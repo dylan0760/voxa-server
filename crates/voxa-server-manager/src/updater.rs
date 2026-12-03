@@ -309,7 +309,7 @@ pub fn whats_new_window(ctx: &egui::Context, wn: &WhatsNew, product: &str, rende
 }
 
 pub fn open_url(url: &str) {
-    if url.starts_with("https://") {
+    if url.starts_with("https://") && !url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
     }
 }

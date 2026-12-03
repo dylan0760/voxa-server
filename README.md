@@ -232,6 +232,19 @@ their update window by themselves. To allow older clients, set
 `require_latest_client = false` and restart the server.
 
 ## Features
+* **Server 1.31.2 / client 1.41.0:**
+  * **Security (1.31.2):** updated the Noise handshake and Curve25519 crates (`snow`
+    0.10.3 and `curve25519-dalek` 5.1.0, addressing RUSTSEC-2026-0626 and
+    RUSTSEC-2026-0620); Voxa Server Manager rejects control characters and spaces in
+    release links before opening them.
+  * **Android in the background (client 1.41.0):** people on Android can choose to stay
+    connected, and keep talking and listening, while Voxa is not on their screen
+    (**Options ▸ Application ▸ Keep Voxa running in the background** in the app). To
+    the server this is an ordinary connection that stays up. While their Voxa is off
+    screen it stops watching screen shares and cameras, and turns its own camera off.
+  * **Padlock (client 1.41.0):** in a channel, Voxa shows a padlock beside **Voice
+    Connected**. Voice is always encrypted between each person and the server, whatever
+    a channel's *Encrypt voice* setting says (see [Security](#security)).
 * **Server 1.31 / client 1.40:** choose a server icon or restore the initials
   under **Edit Virtual Server**. The server accepts square PNG/JPEG icons up to
   256 pixels and 96 KiB. Icons and settings are part of database backups.
