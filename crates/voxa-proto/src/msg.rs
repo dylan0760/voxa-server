@@ -232,6 +232,13 @@ pub enum C2S {
         peer: ClientId,
         stream: u32,
     },
+    // Server 1.32+: append only, so older installations can still read existing messages.
+    /// Save and invite in one operation: only the server knows a new event's ID.
+    SaveEventWithInvites { channel: ChannelId, event: CalendarEvent, meet: Option<ChannelId>, invitees: Vec<String> },
+    /// Invite to an existing event without writing a possibly stale copy of its details.
+    InviteToEvent { channel: ChannelId, id: EventId, invitees: Vec<String> },
+    /// Only the receiving identity can clear its own invitation.
+    DismissEventInvite { channel: ChannelId, id: EventId },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -419,6 +426,13 @@ pub enum S2C {
         text: String,
         ts: u64,
     },
+    // Voxa 1.42+: after identity verification but BEFORE Welcome. An account holder
+    // answers with SignIn or ResumeAccount. No voice, bulk or user data until Welcome.
+    SignInRequired { uid: String, server: String },
+    /// Current invitations for this recipient, filtered like the calendars.
+    EventInvitations(Vec<EventInvitation>),
+    /// Aggregate feedback; never reveal which invitees are currently connected.
+    EventInvitesSent { sent: u32, skipped: u32 },
 }
 
 /// Messages on the secondary "bulk" connection used for screen sharing and file

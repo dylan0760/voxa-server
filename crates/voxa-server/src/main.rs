@@ -363,6 +363,8 @@ pub async fn run(data_dir: PathBuf, console: bool, shutdown: impl std::future::F
         loop {
             t.tick().await;
             hw.enforce_hardware();
+            hw.expire_sign_ins();
+            hw.expire_invitations();
         }
     });
     let purge = server.clone();

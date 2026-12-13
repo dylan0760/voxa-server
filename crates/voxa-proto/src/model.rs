@@ -340,7 +340,25 @@ impl CalendarEvent {
     pub fn going(&self) -> usize {
         self.rsvps.iter().filter(|r| r.answer == RsvpAnswer::Going).count()
     }
+
+    pub fn ends_at(&self) -> u64 {
+        self.start.saturating_add(u64::from(self.duration_min) * 60)
+    }
 }
+
+/// A private invitation, not an access pass. The event's title, time, location and
+/// participants come from the recipient's own authorised calendar, never from the sender.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct EventInvitation {
+    pub channel: ChannelId,
+    pub id: EventId,
+    pub from_uid: String,
+    pub from_name: String,
+    pub sent_at: u64,
+}
+
+pub const MAX_EVENT_INVITEES: usize = 32;
+pub const MAX_EVENT_INBOX: usize = 100;
 
 /// The server calendar (servers 1.23.0+): a calendar everyone on the server can see
 /// whatever channel they are in (with "See the channel calendar" in their server groups).
@@ -735,7 +753,7 @@ pub enum AccountMode {
     /// No accounts (the identity key alone).
     #[default]
     Off,
-    /// People may make an account (and add MFA) to protect their identity.
+    /// Registration is optional. Once enrolled, this identity must authenticate.
     Optional,
     /// Everyone must sign in; until then they only have Guest permissions.
     Required,

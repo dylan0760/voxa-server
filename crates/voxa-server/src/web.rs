@@ -62,6 +62,7 @@ struct Challenge {
 
 struct Login {
     uid: String,
+    origin: String,
     nickname: String,
     server_password: Option<String>,
     /// Channel path to join (empty = the default channel) and its password.
@@ -166,7 +167,7 @@ async fn connection(server: Arc<Server>, web: Arc<Web>, mut s: TcpStream, peer: 
         ("GET", "/style.css") => static_file(&mut s, "text/css; charset=utf-8", STYLE).await,
         ("GET", "/crypto.js") => static_file(&mut s, "text/javascript; charset=utf-8", CRYPTO_JS).await,
         ("GET", "/app.js") => static_file(&mut s, "text/javascript; charset=utf-8", APP_JS).await,
-        ("GET", "/api/server-icon") if live_client(&web, &req).is_some() => {
+        ("GET", "/api/server-icon") if admitted_uid(&server, &web, &req).is_some() => {
             let icon = server.state.lock().server_icon.clone();
             match icon {
                 Some(b) => respond(&mut s, "200 OK", if image_kind(&b) == Some("png") { "image/png" } else { "image/jpeg" }, &[], &b).await,
@@ -347,12 +348,12 @@ async fn login(server: &Server, web: &Web, s: &mut TcpStream, req: &Request, ip:
             return json(s, "403 Forbidden", &[], &refuse(&e)).await;
         }
     }
-    // The first administrator to sign in fixes the page's address (see above).
-    if allowed.is_empty() && learned.is_none() && server.is_server_admin(&uid) {
-        match std::fs::write(server.data_dir.join(ORIGIN_FILE), &origin) {
-            Ok(()) => info!("web: the web page's address is now {origin} (signed in by an administrator); other addresses need web_allowed_origins"),
-            Err(e) => warn!("web: could not save the web page's address: {e}"),
-        }
+    let already_online = server.state.lock().sessions.values().any(|s| s.web && s.info.uid == uid);
+    if already_online {
+        return json(s, "409 Conflict", &[], &refuse("This identity is already connected. Disconnect the other session first.")).await;
+    }
+    if allowed.is_empty() && learned.is_none() && server.identity_is_enough_for_admin(&uid) {
+        remember_origin(server, &origin);
     }
     // Nickname and channel: as given, else what this identity used last time.
     let mut prefs = server.store.web_prefs(&uid).ok().flatten().unwrap_or_default();
@@ -363,7 +364,6 @@ async fn login(server: &Server, web: &Web, s: &mut TcpStream, req: &Request, ip:
     if let Some(ch) = &body.channel {
         prefs.channel = ch.trim().chars().take(400).collect();
     }
-    let _ = server.store.save_web_prefs(&uid, &prefs);
     let token = hex(&crate::secrets::random_bytes::<32>());
     {
         let mut logins = web.logins.lock();
@@ -372,6 +372,7 @@ async fn login(server: &Server, web: &Web, s: &mut TcpStream, req: &Request, ip:
             token.clone(),
             Login {
                 uid: uid.clone(),
+                origin,
                 nickname: if prefs.nickname.is_empty() { "Web admin".into() } else { prefs.nickname.clone() },
                 server_password: password,
                 channel: prefs.channel.clone(),
@@ -381,7 +382,7 @@ async fn login(server: &Server, web: &Web, s: &mut TcpStream, req: &Request, ip:
             },
         );
     }
-    info!("web: {uid} signed in from {ip}");
+    info!("web: identity proved from {ip}");
     let cookie = format!(
         "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
         LOGIN_LIFETIME.as_secs(),
@@ -405,6 +406,8 @@ async fn logout(server: &Server, web: &Web, s: &mut TcpStream, req: &Request, se
 struct Joining {
     token: String,
     uid: String,
+    origin: String,
+    expires: Instant,
     nickname: String,
     server_password: Option<String>,
     channel: String,
@@ -419,6 +422,8 @@ fn signed_in(web: &Web, req: &Request) -> Option<Joining> {
     Some(Joining {
         token: token.clone(),
         uid: l.uid.clone(),
+        origin: l.origin.clone(),
+        expires: l.created + LOGIN_LIFETIME,
         nickname: l.nickname.clone(),
         server_password: l.server_password.clone(),
         channel: l.channel.clone(),
@@ -426,11 +431,27 @@ fn signed_in(web: &Web, req: &Request) -> Option<Joining> {
     })
 }
 
-/// Removes a page's session, unless its client id was already given to someone else.
-fn end_session(server: &Server, id: ClientId, close: &Arc<Notify>, reason: &str) {
-    let ours = server.state.lock().sessions.get(&id).map(|s| Arc::ptr_eq(&s.close, close)).unwrap_or(false);
-    if ours {
+/// The ID lease stays alive through removal, including cancelled login prompts.
+fn end_session(server: &Server, id: ClientId, lease: &Arc<Notify>, reason: &str) {
+    if server.owns_login(id, lease) {
         server.remove_session(id, LeaveReason::Disconnected(reason.into()));
+    }
+}
+
+fn remember_origin(server: &Server, origin: &str) {
+    if !server.cfg.web_allowed_origins.is_empty() {
+        return;
+    }
+    // A concurrent first sign-in must not overwrite the established origin.
+    use std::io::Write;
+    match std::fs::File::create_new(server.data_dir.join(ORIGIN_FILE)) {
+        Ok(mut file) => {
+            if let Err(e) = file.write_all(origin.as_bytes()) {
+                warn!("web: could not save the web page's address: {e}");
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => warn!("web: could not save the web page's address: {e}"),
     }
 }
 
@@ -439,19 +460,18 @@ fn end_session(server: &Server, id: ClientId, close: &Arc<Notify>, reason: &str)
 /// The page's live connection: joins the server as this identity and streams every
 /// message to the page until it is closed.
 async fn events(server: &Server, web: &Web, s: &mut TcpStream, req: &Request, ip: IpAddr) -> std::io::Result<()> {
-    let Some(Joining { token, uid, nickname, server_password: password, channel, channel_password }) = signed_in(web, req) else {
+    let Some(Joining { token, uid, origin, expires, nickname, server_password: password, channel, channel_password }) = signed_in(web, req) else {
         return json(s, "401 Unauthorized", &[], &serde_json::json!({ "error": "Not signed in" })).await;
     };
     s.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\n",
     )
     .await?;
-    // One live page per sign-in: an older tab is closed.
-    let old = web.logins.lock().get_mut(&token).and_then(|l| l.client.take());
-    if let Some((id, close)) = old {
-        close.notify_one();
-        end_session(server, id, &close, "Opened in another tab");
+    if server.cfg.web_allowed_origins.is_empty() && learned_origin(server).is_some_and(|p| p != origin) {
+        s.write_all(event(&S2C::Refused("This web address is not allowed for this server's web page".into())).as_bytes()).await?;
+        return Ok(());
     }
+    let saved_channel = channel.clone();
     // "?invisible=1": join appearing offline (kept on the page like the client's status).
     let channel = if req.param("invisible").as_deref() == Some("1") {
         let (no_channel, _, path) = join::parse(&channel);
@@ -471,27 +491,49 @@ async fn events(server: &Server, web: &Web, s: &mut TcpStream, req: &Request, ip
         // Web pages understand every message of this server version.
         version: MIN_CLIENT_VERSION.into(),
         platform: "Web".into(),
-        nickname,
+        nickname: nickname.clone(),
         server_password: password,
         default_channel: channel,
         default_channel_password: channel_password,
     };
-    let id = match server.login(uid, ip, hello, Outbox { tx, close: close.clone() }, close.clone(), true) {
+    // Claim this cookie's one event stream atomically. Opening another tab, or
+    // proving the same identity with a different cookie, never kicks a live page.
+    let joined = {
+        let mut logins = web.logins.lock();
+        match logins.get_mut(&token) {
+            None => Err("Sign in first".to_string()),
+            Some(l) if l.client.is_some() => Err("This identity is already connected. Disconnect the other session first.".to_string()),
+            Some(l) => server.login(uid.clone(), ip, hello, Outbox { tx, close: close.clone() }, close.clone(), true)
+                .inspect(|&id| l.client = Some((id, close.clone()))),
+        }
+    };
+    let id = match joined {
         Ok(id) => id,
         Err(e) => {
             let _ = s.write_all(event(&S2C::Refused(e)).as_bytes()).await;
             return Ok(());
         }
     };
-    match web.logins.lock().get_mut(&token) {
-        Some(l) => l.client = Some((id, close.clone())),
-        None => close.notify_one(),
-    }
     let mut ping = tokio::time::interval(Duration::from_secs(20));
+    let expiry = tokio::time::sleep_until(expires.into());
+    tokio::pin!(expiry);
+    let mut eof = [0u8; 1];
     let reason = loop {
         tokio::select! {
             o = rx.recv() => match o {
                 Some(Out::Msg(m)) => {
+                    if matches!(m, S2C::Welcome { .. }) {
+                        let st = server.state.lock();
+                        if let Some(session) = st.sessions.get(&id) {
+                            if st.server_perms(session) & perm::SERVER_EDIT != 0 {
+                                remember_origin(server, &origin);
+                            }
+                            let mut prefs = server.store.web_prefs(&uid).ok().flatten().unwrap_or_default();
+                            prefs.nickname = nickname.clone();
+                            prefs.channel = saved_channel.clone();
+                            let _ = server.store.save_web_prefs(&uid, &prefs);
+                        }
+                    }
                     if s.write_all(event(&m).as_bytes()).await.is_err() {
                         break "Closed the web page";
                     }
@@ -499,6 +541,12 @@ async fn events(server: &Server, web: &Web, s: &mut TcpStream, req: &Request, ip
                 Some(Out::Close) | None => break "Disconnected",
             },
             _ = close.notified() => break "Disconnected",
+            // An expired cookie must not keep a read-only stream (and the only
+            // live web slot for this identity) open indefinitely.
+            _ = &mut expiry => break "Web sign-in expired",
+            // EventSource sends no further bytes. Notice a closed tab immediately
+            // so a normal reload need not wait for the next keepalive.
+            _ = s.read(&mut eof) => break "Closed the web page",
             _ = ping.tick() => {
                 if s.write_all(b": ping\n\n").await.is_err() {
                     break "Closed the web page";
@@ -556,6 +604,9 @@ async fn send(server: &Server, web: &Web, s: &mut TcpStream, req: &Request) -> s
             | C2S::OfferMedia { .. }
             | C2S::AnswerMedia { .. }
             | C2S::SetGame(_)
+            | C2S::SaveEventWithInvites { .. }
+            | C2S::InviteToEvent { .. }
+            | C2S::DismissEventInvite { .. }
     ) {
         return json(s, "400 Bad Request", &[], &serde_json::json!({ "error": "Not available on the web page" })).await;
     }
@@ -632,10 +683,10 @@ const THEMES: [&str; 26] = [
 
 /// What this identity's web page remembers (theme, nickname, channel).
 async fn prefs(server: &Server, web: &Web, s: &mut TcpStream, req: &Request) -> std::io::Result<()> {
-    let Some(j) = signed_in(web, req) else {
+    let Some(uid) = admitted_uid(server, web, req) else {
         return json(s, "401 Unauthorized", &[], &serde_json::json!({ "error": "Not signed in" })).await;
     };
-    let p = server.store.web_prefs(&j.uid).ok().flatten().unwrap_or_default();
+    let p = server.store.web_prefs(&uid).ok().flatten().unwrap_or_default();
     json(s, "200 OK", &[], &serde_json::json!({ "theme": p.theme, "nickname": p.nickname, "channel": p.channel })).await
 }
 
@@ -647,13 +698,13 @@ struct PrefsBody {
 }
 
 async fn save_prefs(server: &Server, web: &Web, s: &mut TcpStream, req: &Request) -> std::io::Result<()> {
-    let Some(j) = signed_in(web, req) else {
+    let Some(uid) = admitted_uid(server, web, req) else {
         return json(s, "401 Unauthorized", &[], &serde_json::json!({ "error": "Not signed in" })).await;
     };
     let Ok(body) = serde_json::from_slice::<PrefsBody>(&req.body) else {
         return json(s, "400 Bad Request", &[], &serde_json::json!({ "error": "Bad request" })).await;
     };
-    let mut p = server.store.web_prefs(&j.uid).ok().flatten().unwrap_or_default();
+    let mut p = server.store.web_prefs(&uid).ok().flatten().unwrap_or_default();
     if let Some(t) = body.theme.filter(|t| THEMES.contains(&t.as_str())) {
         p.theme = t;
     }
@@ -663,14 +714,14 @@ async fn save_prefs(server: &Server, web: &Web, s: &mut TcpStream, req: &Request
     if let Some(c) = body.channel {
         p.channel = c.trim().chars().take(400).collect();
     }
-    let _ = server.store.save_web_prefs(&j.uid, &p);
+    let _ = server.store.save_web_prefs(&uid, &p);
     respond(s, "204 No Content", "text/plain", &[], b"").await
 }
 
 /// The server's statistics (traffic since it started), for administrators.
 async fn stats(server: &Server, web: &Web, s: &mut TcpStream, req: &Request) -> std::io::Result<()> {
-    let allowed = live_client(web, req)
-        .map(|id| {
+    let allowed = live_session(web, req)
+        .map(|(id, _lease)| {
             let st = server.state.lock();
             st.sessions.get(&id).map(|x| st.server_perms(x) & perm::SERVER_EDIT != 0).unwrap_or(false)
         })
@@ -695,7 +746,7 @@ async fn stats(server: &Server, web: &Web, s: &mut TcpStream, req: &Request) -> 
 /// Someone's avatar picture (signed-in pages only).
 async fn avatar(server: &Server, web: &Web, s: &mut TcpStream, req: &Request) -> std::io::Result<()> {
     let uid = req.param("uid").unwrap_or_default();
-    if signed_in(web, req).is_none() || uid.len() > 64 {
+    if admitted_uid(server, web, req).is_none() || uid.len() > 64 {
         return respond(s, "404 Not Found", "text/plain", &[], b"Not found").await;
     }
     match server.store.avatar(&uid).ok().flatten().filter(|a| !a.image.is_empty()) {
@@ -707,8 +758,12 @@ async fn avatar(server: &Server, web: &Web, s: &mut TcpStream, req: &Request) ->
     }
 }
 
-fn live_client(web: &Web, req: &Request) -> Option<ClientId> {
-    live_session(web, req).map(|p| p.0)
+/// A cookie can have a pending ID for /api/send before account sign-in. Only
+/// Welcome gives that ID a live Session and access to the other endpoints.
+fn admitted_uid(server: &Server, web: &Web, req: &Request) -> Option<String> {
+    let (id, lease) = live_session(web, req)?;
+    let st = server.state.lock();
+    st.sessions.get(&id).filter(|s| Arc::ptr_eq(&s.close, &lease)).map(|s| s.info.uid.clone())
 }
 fn live_session(web: &Web, req: &Request) -> Option<(ClientId, Arc<Notify>)> {
     let token = req.cookie(COOKIE)?;
@@ -851,7 +906,7 @@ async fn read_request(s: &mut TcpStream, web: &Web) -> Option<Request> {
     let req = Request { method, path, query, headers, body: Vec::new() };
     // File uploads are streamed into the same quota-reserved temp files as TCP
     // uploads. Never buffer an entire file as an HTTP request body.
-    if req.path == "/api/files/upload" && req.method == "POST" && req.sent_by_page() && live_client(web, &req).is_some() {
+    if req.path == "/api/files/upload" && req.method == "POST" && req.sent_by_page() && live_session(web, &req).is_some() {
         let mut body = buf.split_off(head_end + 4);
         body.truncate(len);
         return Some(Request { body, ..req });

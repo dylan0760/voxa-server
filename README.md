@@ -158,8 +158,8 @@ Obsidian) and the two-tone ones where one colour blends into another.
     channel groups, personal permissions, descriptions;
   * edit the virtual server and the file limits, groups and permissions, the ban list,
     and privilege keys;
-  * set the calendar permissions in the permission editor (the calendars themselves are
-    in Voxa);
+  * set the calendar permissions in the permission editor and see a notice about
+    event invitations. Organise events and respond in the Voxa app;
   * remove someone who is offline from the server: right-click them in 👥 People ▸
     **Remove from Server…** (1.23.0);
   * use the 🌴 Vice City theme (1.23.0), like Voxa's, or **Your picture** (1.24.0): a
@@ -230,8 +230,14 @@ accepts clients that are at least the newest Voxa it knows:
 Older clients are refused with a message to update. Voxa 1.15.0 and newer then open
 their update window by themselves. To allow older clients, set
 `require_latest_client = false` and restart the server.
+The sign-in step for an identity with an enabled account needs **Voxa 1.42+** even
+in compatibility mode. Update the apps before rolling out Server 1.32.
 
 ## Features
+* **Server 1.32.0 / client 1.42.0:** [event invitations](#event-invitations) for both
+  calendars, protection against duplicate logins and an account sign-in step on new
+  devices. The server and Server Manager also use `serde_json` 1.0.157, addressing
+  RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
 * **Server 1.31.2 / client 1.41.0:**
   * **Security (1.31.2):** updated the Noise handshake and Curve25519 crates (`snow`
     0.10.3 and `curve25519-dalek` 5.1.0, addressing RUSTSEC-2026-0626 and
@@ -507,9 +513,16 @@ their update window by themselves. To allow older clients, set
   * **Edit Virtual Server → Accounts & security:** **Off** (the default), **Optional**,
     **Required for staff** (everyone whose groups give more than the default server group)
     or **Required for everyone**, plus **Staff must also use an authenticator app**.
-  * Until someone the rules apply to signs in, they get only **Guest** permissions, talk
-    power and join power, and see only what Guests see. The server refuses a change that
-    would lock out the admin making it.
+  * **Optional** controls registration. People without an account can join as before.
+    Once an identity has an account, any mode except **Off** requires its credentials
+    or a valid remembered-device token before admission, including on the web page.
+    People who still need to create a required account or finish staff MFA setup
+    have only **Guest** permissions. The server refuses a change that would lock out
+    the admin making it.
+  * **One app and one web page per identity.** A second live connection of the same
+    kind is refused. Disconnect the previous device to switch. Pending sign-ins
+    expire after five minutes and never replace another session, reserve its place,
+    change its nickname, or collect its waiting messages.
   * **MFA:** authenticator apps (TOTP, RFC 6238: Microsoft / Google Authenticator,
     Aegis, 2FAS, Yubico Authenticator with a YubiKey), with 10 one-time recovery codes.
   * **Remembered devices:** a token that signs a device in for 30 days (at most 10 per
@@ -541,6 +554,20 @@ their update window by themselves. To allow older clients, set
   * When groups, hidden lists, channels or sign-ins change, everyone is told what
     appeared or disappeared for them right away.
 
+### Event invitations
+* In the Windows or Android app, **Invite people** works when creating or editing an
+  event and on an existing event. Organisers need **See the channel calendar** and
+  **Create and edit calendar events** in that calendar, plus **Send private messages**
+  on the server. The server checks both people's DM blocks.
+* Pick up to **32** known identities per batch. Sending is rate limited. The server
+  keeps up to **100** pending invitations per person for at most **30 days**. These
+  are encrypted, included in backups and separate from the calendar's public RSVPs.
+* The app shows an invitation message immediately or on the next authenticated
+  connection. It loads the event's current details through the normal calendar
+  permissions. An invitation never reveals a hidden channel, unlocks a private
+  calendar, adds a participant or bypasses the attendance cap. Deleted and ended
+  events are skipped. Opening or dismissing an invitation clears it.
+
 ## Security
 * **Connections:** Noise `XX_25519_ChaChaPoly_BLAKE2s` with mutual authentication,
   for both of a client's connections (the second one carries files, pictures, screen
@@ -567,8 +594,11 @@ their update window by themselves. To allow older clients, set
   * Ten wrong passwords or codes in a row lock an account for 15 minutes. Only the
     identity that owns an account can try to sign in to it. Without an account, the
     password is checked against a dummy hash, so the answer takes just as long.
-  * Recovery-code resets can be tried by anyone for any username, so wrong codes are
-    rate limited but never lock the account (strangers can't lock its owner out).
+  * Recovery-code resets require the matching identity, username and an unused
+    recovery code. Wrong codes are rate limited and don't lock the account.
+  * Account verification runs before the server announces a connection, issues
+    voice and file keys or delivers private data. Concurrent sign-ins are checked
+    again when the server admits the first verified connection.
   * An administrator's reset makes a random 75-bit temporary password, shown only to
     them (never logged). The account can't get its permissions back until the owner
     chooses a new password, so the administrator doesn't keep a working password.

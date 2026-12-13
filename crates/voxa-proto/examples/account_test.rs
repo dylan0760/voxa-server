@@ -1,6 +1,5 @@
-//! Accounts and hidden channels (servers 1.25.0+): making an account, an authenticator
-//! app, the server's rules (staff limited to Guest until they sign in), remembered
-//! devices, recovery codes, and channels hidden from a group.
+//! Accounts and hidden channels (servers 1.32.0+): optional enrolment, concurrent
+//! prompts, authenticated admission, MFA, remembered devices and hidden channels.
 //! `cargo run -p voxa-proto --example account_test -- 127.0.0.1:9988 <server data dir>`
 //! Must be built from the client repository (it reports the client version).
 
@@ -28,7 +27,7 @@ struct User {
     channels: Vec<ChannelId>,
 }
 
-async fn login(addr: &str, kp: &KeyPair, nick: &str) -> User {
+async fn begin(addr: &str, kp: &KeyPair, nick: &str) -> (SecureReader<R>, SecureWriter<W>, S2C) {
     let s = TcpStream::connect(addr).await.unwrap();
     let (r, w) = s.into_split();
     let sec = transport::connect(r, w, &kp.private).await.unwrap();
@@ -44,7 +43,17 @@ async fn login(addr: &str, kp: &KeyPair, nick: &str) -> User {
     })
     .await
     .unwrap();
-    let S2C::Welcome { your_id, your_uid, channels, .. } = r.recv::<S2C>().await.unwrap() else { panic!("refused") };
+    let first = timeout(Duration::from_secs(5), r.recv::<S2C>()).await.unwrap().unwrap();
+    (r, w, first)
+}
+
+async fn login(addr: &str, kp: &KeyPair, nick: &str) -> User {
+    let (mut r, mut w, first) = begin(addr, kp, nick).await;
+    if let S2C::SignInRequired { uid, .. } = first {
+        assert_eq!(uid, voxa_proto::identity::uid_from_public(&kp.public));
+        return User { r, w, id: 0, uid, welcome: Vec::new(), channels: Vec::new() };
+    }
+    let S2C::Welcome { your_id, your_uid, channels, .. } = first else { panic!("refused") };
     w.send(&C2S::Hardware(vec![hardware_token("x", nick)])).await.unwrap();
     let mut welcome = Vec::new();
     while let Ok(Ok(m)) = timeout(Duration::from_millis(400), r.recv::<S2C>()).await {
@@ -56,7 +65,17 @@ async fn login(addr: &str, kp: &KeyPair, nick: &str) -> User {
 async fn wait<T>(u: &mut User, secs: u64, mut f: impl FnMut(S2C) -> Option<T>) -> Option<T> {
     timeout(Duration::from_secs(secs), async {
         loop {
-            if let Some(t) = f(u.r.recv::<S2C>().await.unwrap()) {
+            let message = u.r.recv::<S2C>().await.unwrap();
+            if let S2C::Welcome { your_id, ref your_uid, ref channels, .. } = message {
+                assert_eq!(u.id, 0);
+                assert_eq!(your_uid, &u.uid);
+                u.id = your_id;
+                u.channels = channels.iter().map(|c| c.id).collect();
+                u.w.send(&C2S::Hardware(vec![hardware_token("x", &u.uid)])).await.unwrap();
+            } else if u.id == 0 {
+                assert!(matches!(message, S2C::Error(_) | S2C::Pong(_) | S2C::Refused(_) | S2C::Notice(_)), "session data before sign-in");
+            }
+            if let Some(t) = f(message) {
                 return t;
             }
         }
@@ -139,9 +158,36 @@ async fn main() {
     alice.w.send(&C2S::CreateAccount { username: "a l".into(), password: "0123456789".into() }).await.unwrap();
     println!("4. a bad username: \"{}\"", error(&mut alice).await);
     alice.w.send(&C2S::CreateAccount { username: "alice".into(), password: "correct horse 1".into() }).await.unwrap();
-    let st = state(&mut alice).await;
+    let st = wait(&mut alice, 5, |m| match m {
+        S2C::AccountState(a) if a.signed_in => Some(a),
+        _ => None,
+    }).await.expect("account not created");
     assert!(st.signed_in && st.username.as_deref() == Some("alice") && !st.must_change);
     println!("4. made an account, signed in");
+
+    let (_, _, reply) = begin(&addr, &alice_key, "Other device").await;
+    assert!(matches!(reply, S2C::Refused(reason) if reason.contains("already connected")));
+    alice.w.send(&C2S::Ping(77)).await.unwrap();
+    wait(&mut alice, 5, |m| matches!(m, S2C::Pong(77)).then_some(())).await.expect("first session was disconnected");
+    let old_id = alice.id;
+    alice.w.send(&C2S::Disconnect("Switching devices".into())).await.unwrap();
+    drop(alice);
+    wait(&mut bob, 5, |m| matches!(m, S2C::ClientLeft {id,..} if id == old_id).then_some(())).await.expect("Alice did not leave");
+    let mut pending = login(&addr, &alice_key, "Pending").await;
+    assert_eq!(pending.id, 0, "an enrolled user joined Optional without signing in");
+    pending.w.send(&C2S::GetPeople).await.unwrap();
+    assert_eq!(error(&mut pending).await, "Sign in first");
+    pending.w.send(&C2S::SignIn { username: "alice".into(), password: "not the password".into(), code: None, remember: false }).await.unwrap();
+    assert!(error(&mut pending).await.contains("Wrong"));
+    let mut alice = login(&addr, &alice_key, "Alice").await;
+    assert_eq!(alice.id, 0, "a pending dialog reserved the account");
+    alice.w.send(&C2S::SignIn { username: "alice".into(), password: "correct horse 1".into(), code: None, remember: false }).await.unwrap();
+    assert!(state(&mut alice).await.signed_in && alice.id != 0);
+    pending.w.send(&C2S::Ping(78)).await.unwrap();
+    wait(&mut pending, 5, |m| matches!(m, S2C::Refused(_)).then_some(())).await.expect("losing prompt was not refused");
+    alice.w.send(&C2S::Ping(79)).await.unwrap();
+    wait(&mut alice, 5, |m| matches!(m, S2C::Pong(79)).then_some(())).await.expect("session displaced by stale prompt");
+    println!("4. Optional: new devices wait for sign-in; duplicate connections and racing prompts leave the signed-in session intact");
 
     // Usernames are unique (any case).
     bob.w.send(&C2S::CreateAccount { username: "ALICE".into(), password: "0123456789x".into() }).await.unwrap();
@@ -161,7 +207,7 @@ async fn main() {
     assert_eq!(codes.len(), 10);
     let st = state(&mut alice).await;
     assert!(st.mfa && st.recovery_left == 10);
-    println!("6. authenticator app on, 10 recovery codes ({}...)", codes[0]);
+    println!("6. authenticator app on, 10 recovery codes");
     alice.w.send(&C2S::SetAccountPolicy(AccountPolicy { mfa_for_staff: true, ..staff })).await.unwrap();
     let p = wait(&mut bob, 5, |m| if let S2C::AccountPolicy(p) = m { Some(p) } else { None }).await.expect("no policy");
     assert_eq!(p.mode, AccountMode::RequiredForStaff);
@@ -205,15 +251,13 @@ async fn main() {
     assert!(!bob2.welcome.iter().any(|m| matches!(m, S2C::ClientJoined(c) if c.id == aid)));
     println!("8. a newcomer does not get it either");
 
-    // Alice again, from scratch: limited to Guest (staff, not signed in), so the channel is
-    // hidden from her too... except it is her own: she is put in the default channel.
+    // An enrolled identity sees neither the staff channel nor the default one until sign-in.
     drop(alice);
     tokio::time::sleep(Duration::from_millis(500)).await;
     let mut alice = login(&addr, &alice_key, "Alice").await;
-    let st = welcome_state(&alice);
-    assert!(st.limited && !st.signed_in && st.username.as_deref() == Some("alice"));
+    assert!(alice.id == 0 && alice.channels.is_empty() && alice.welcome.is_empty());
     alice.w.send(&C2S::SetChannelHidden { channel: secret_ch, groups: vec![] }).await.unwrap();
-    println!("9. staff not signed in are limited (\"{}\"); editing: \"{}\"", st.reason, error(&mut alice).await);
+    assert_eq!(error(&mut alice).await, "Sign in first");
     // The right password alone must not make recovery codes (they would replace the app).
     alice.w.send(&C2S::NewRecoveryCodes { password: "correct horse 1".into() }).await.unwrap();
     println!("9. new recovery codes with only the password: \"{}\"", error(&mut alice).await);
@@ -225,6 +269,7 @@ async fn main() {
     let token = wait(&mut alice, 5, |m| if let S2C::AccountToken(t) = m { Some(t) } else { None }).await.expect("no token");
     let st = state(&mut alice).await;
     assert!(st.signed_in && !st.limited && st.recovery_left == 9);
+    assert!(alice.channels.contains(&secret_ch));
     println!("10. signed in with a recovery code (9 left), this device remembered");
     alice.w.send(&C2S::SignIn { username: "alice".into(), password: "correct horse 1".into(), code: Some(codes[0].clone()), remember: false }).await.unwrap();
     println!("10. the same recovery code again: \"{}\"", error(&mut alice).await);

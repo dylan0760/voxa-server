@@ -45,6 +45,8 @@ const GROUP_CHATS: TableDefinition<u64, &[u8]> = TableDefinition::new("group_cha
 const GROUP_QUEUE: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("group_queue");
 /// Channel id -> the channel's calendars and events (encrypted).
 const CALENDARS: TableDefinition<u64, &[u8]> = TableDefinition::new("calendars");
+/// Encrypted event references per recipient, separate from shared calendar records.
+const INVITATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("event_invitations");
 /// Accounts (1.25.0+): identity uid -> sealed AccountRec.
 const ACCOUNTS: TableDefinition<&str, &[u8]> = TableDefinition::new("accounts");
 /// Lower-case username -> identity uid (usernames are unique on a server).
@@ -242,7 +244,7 @@ pub struct Store {
     cipher: XChaCha20Poly1305,
 }
 
-fn enc<T: Serialize>(v: &T) -> Vec<u8> {
+fn enc<T: Serialize + ?Sized>(v: &T) -> Vec<u8> {
     bincode::serialize(v).expect("serialize")
 }
 
@@ -294,6 +296,7 @@ impl Store {
             w.open_table(GROUP_CHATS)?;
             w.open_table(GROUP_QUEUE)?;
             w.open_table(CALENDARS)?;
+            w.open_table(INVITATIONS)?;
             w.open_table(ACCOUNTS)?;
             w.open_table(USERNAMES)?;
             w.commit()?;
@@ -334,6 +337,7 @@ impl Store {
             GROUP_CHATS.name(),
             GROUP_QUEUE.name(),
             CALENDARS.name(),
+            INVITATIONS.name(),
             ACCOUNTS.name(),
             USERNAMES.name(),
         ];
@@ -356,7 +360,7 @@ impl Store {
                 }
             })*};
         }
-        copy!(META, CHANNELS, GROUPS, CLIENTS, CHANNEL_GROUPS, BANS, PRIVKEYS, CHAT, CLIENT_PERMS, IMAGE_META, IMAGE_DATA, CLIPS, PINS, OFFLINE, EDITS, AVATARS, WEB_PREFS, HW_BANS, GROUP_CHATS, GROUP_QUEUE, CALENDARS, ACCOUNTS, USERNAMES);
+        copy!(META, CHANNELS, GROUPS, CLIENTS, CHANNEL_GROUPS, BANS, PRIVKEYS, CHAT, CLIENT_PERMS, IMAGE_META, IMAGE_DATA, CLIPS, PINS, OFFLINE, EDITS, AVATARS, WEB_PREFS, HW_BANS, GROUP_CHATS, GROUP_QUEUE, CALENDARS, INVITATIONS, ACCOUNTS, USERNAMES);
         w.commit()?;
         Ok(())
     }
@@ -718,6 +722,7 @@ impl Store {
             existed = w.open_table(CLIENTS)?.remove(uid)?.is_some();
             w.open_table(CLIENT_PERMS)?.remove(uid)?;
             w.open_table(WEB_PREFS)?.remove(uid)?;
+            w.open_table(INVITATIONS)?.remove(uid)?;
             w.open_table(META)?.remove(format!("dm-blocks:{uid}").as_str())?;
             let mut cg = w.open_table(CHANNEL_GROUPS)?;
             let keys: Vec<u64> = cg.range((uid, 0)..=(uid, u64::MAX))?.filter_map(|r| r.ok()).map(|(k, _)| k.value().1).collect();
@@ -767,9 +772,12 @@ impl Store {
     pub fn account(&self, uid: &str) -> R<Option<AccountRec>> {
         let r = self.db.begin_read()?;
         let t = r.open_table(ACCOUNTS)?;
-        Ok(t.get(uid)?
-            .and_then(|v| self.unseal_raw(&Self::account_aad(uid), v.value()))
-            .and_then(|p| dec::<AccountRec>(&p).or_else(|| dec::<AccountRecV0>(&p).map(AccountRec::from))))
+        // An unreadable account is not an unregistered identity (particularly in Optional mode).
+        let Some(blob) = t.get(uid)? else { return Ok(None) };
+        let record = self.unseal_raw(&Self::account_aad(uid), blob.value())
+            .and_then(|p| dec::<AccountRec>(&p).or_else(|| dec::<AccountRecV0>(&p).map(AccountRec::from)))
+            .ok_or_else(|| anyhow::anyhow!("Could not read the protected account"))?;
+        Ok(Some(record))
     }
 
     /// The identity a username belongs to.
@@ -1129,18 +1137,74 @@ impl Store {
         Ok(t.get(MEET_KEY)?.and_then(|v| self.unseal_raw(MEET_AAD, v.value())).and_then(|p| dec(&p)).unwrap_or_default())
     }
 
-    pub fn save_calendar_meet(&self, meet: &[(u64, u64)]) -> R<()> {
-        let blob = self.seal_raw(MEET_AAD, &enc(&meet.to_vec()));
+    fn invitation_aad(uid: &str) -> Vec<u8> {
+        [b"voxa-event-invitations".as_slice(), uid.as_bytes()].concat()
+    }
+
+    fn read_inbox(&self, uid: &str, data: &[u8]) -> R<Vec<EventInvitation>> {
+        self.unseal_raw(&Self::invitation_aad(uid), data).and_then(|p| dec(&p))
+            .ok_or_else(|| anyhow::anyhow!("Could not read event invitations"))
+    }
+
+    pub fn invitations(&self, uid: &str) -> R<Vec<EventInvitation>> {
+        let r = self.db.begin_read()?;
+        let table = r.open_table(INVITATIONS)?;
+        match table.get(uid)? {
+            Some(v) => self.read_inbox(uid, v.value()),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Save the event, its meeting place and private invitations together. A
+    /// failed write must never leave invitations for a different future event.
+    pub fn save_calendar_changes(
+        &self,
+        calendar: Option<(ChannelId, &ChannelCalendar)>,
+        meet: Option<&[(EventId, ChannelId)]>,
+        inboxes: &[(String, Vec<EventInvitation>)],
+    ) -> R<()> {
         let w = self.db.begin_write()?;
-        w.open_table(CALENDARS)?.insert(MEET_KEY, blob.as_slice())?;
+        if let Some((ch, cal)) = calendar {
+            let blob = self.seal_raw(&Self::calendar_aad(ch), &enc(cal));
+            w.open_table(CALENDARS)?.insert(ch, blob.as_slice())?;
+        }
+        if let Some(meet) = meet {
+            let blob = self.seal_raw(MEET_AAD, &enc(meet));
+            w.open_table(CALENDARS)?.insert(MEET_KEY, blob.as_slice())?;
+        }
+        for (uid, list) in inboxes {
+            if list.is_empty() {
+                w.open_table(INVITATIONS)?.remove(uid.as_str())?;
+            } else {
+                let blob = self.seal_raw(&Self::invitation_aad(uid), &enc(list));
+                w.open_table(INVITATIONS)?.insert(uid.as_str(), blob.as_slice())?;
+            }
+        }
         w.commit()?;
         Ok(())
     }
 
-    pub fn save_calendar(&self, ch: u64, cal: &ChannelCalendar) -> R<()> {
-        let blob = self.seal_raw(&Self::calendar_aad(ch), &enc(cal));
+    pub fn purge_invitations_before(&self, cutoff: u64) -> R<()> {
         let w = self.db.begin_write()?;
-        w.open_table(CALENDARS)?.insert(ch, blob.as_slice())?;
+        {
+            let mut t = w.open_table(INVITATIONS)?;
+            let keys: Vec<_> = t.iter()?.map(|row| row.map(|(key, _)| key.value().to_owned())).collect::<Result<_, _>>()?;
+            for uid in keys {
+                let uid = uid.as_str();
+                let mut list = match t.get(uid)? {
+                    Some(value) => self.read_inbox(uid, value.value())?,
+                    None => continue,
+                };
+                let len = list.len();
+                list.retain(|i| i.sent_at >= cutoff);
+                if list.is_empty() {
+                    t.remove(uid)?;
+                } else if list.len() != len {
+                    let blob = self.seal_raw(&Self::invitation_aad(uid), &enc(&list));
+                    t.insert(uid, blob.as_slice())?;
+                }
+            }
+        }
         w.commit()?;
         Ok(())
     }

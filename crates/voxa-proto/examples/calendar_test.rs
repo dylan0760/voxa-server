@@ -19,6 +19,7 @@ struct User {
     r: SecureReader<R>,
     w: SecureWriter<W>,
     id: ClientId,
+    uid: String,
 }
 
 async fn login(addr: &str, nick: &str) -> User {
@@ -38,10 +39,10 @@ async fn login(addr: &str, nick: &str) -> User {
     })
     .await
     .unwrap();
-    let S2C::Welcome { your_id, .. } = r.recv::<S2C>().await.unwrap() else { panic!("refused") };
+    let S2C::Welcome { your_id, your_uid, .. } = r.recv::<S2C>().await.unwrap() else { panic!("refused") };
     w.send(&C2S::Hardware(vec![hardware_token("x", nick)])).await.unwrap();
     while let Ok(Ok(_)) = timeout(Duration::from_millis(400), r.recv::<S2C>()).await {}
-    User { r, w, id: your_id }
+    User { r, w, id: your_id, uid: your_uid }
 }
 
 async fn wait<T>(u: &mut User, secs: u64, mut f: impl FnMut(S2C) -> Option<T>) -> Option<T> {
@@ -149,12 +150,38 @@ async fn main() {
     assert_eq!(cals.len(), 1);
     let raids = cals[0].id;
     let start = now() + 86_400;
-    alice.w.send(&C2S::SaveEvent { channel: ch, event: event(raids, "Raid at 8", start, Some(1)) }).await.unwrap();
-    let (_, evs) = calendar(&mut bob, ch).await;
+    alice.w.send(&C2S::SaveEventWithInvites {
+        channel: ch, event: event(raids, "Raid at 8", start, Some(1)), meet: None,
+        invitees: vec![bob.uid.clone(), bob.uid.clone(), alice.uid.clone(), carol.uid.clone()],
+    }).await.unwrap();
+    let result = wait(&mut alice, 5, |m| match m {
+        S2C::EventInvitesSent {sent, skipped} => Some((sent, skipped)),
+        S2C::Error(e) => panic!("{e}"),
+        _ => None,
+    }).await;
+    assert_eq!(result, Some((2, 2)));
+    let invite = |m| match m {
+        S2C::EventInvitations(list) if list.len() == 1 => Some(list[0].clone()),
+        S2C::Calendar { .. } => panic!("calendar leaked before joining"),
+        _ => None,
+    };
+    let outside = wait(&mut carol, 5, invite).await.unwrap();
+    assert_eq!(outside.from_uid, alice.uid);
+    assert_eq!(outside.channel, ch);
+    let (_, evs) = wait(&mut bob, 5, |m| match m {
+        S2C::Calendar { channel, events, .. } if channel == ch => Some((channel, events)),
+        _ => None,
+    }).await.unwrap();
+    let inside = wait(&mut bob, 5, invite).await.unwrap();
+    assert_eq!(inside, outside);
     assert_eq!(evs.len(), 1);
     assert_eq!(evs[0].created_by, "Alice");
     let eid = evs[0].id;
-    println!("3. Alice added a calendar and arranged an event; Bob got both");
+    assert_eq!(eid, inside.id);
+    assert_eq!(evs[0].going(), 0, "an invitation should not reserve a place");
+    bob.w.send(&C2S::InviteToEvent { channel: ch, id: eid, invitees: vec![alice.uid.clone()] }).await.unwrap();
+    assert!(!error(&mut bob).await.is_empty());
+    println!("3. invitations reached the right people without granting calendar access, RSVP or organiser rights");
 
     // Answers, with a limit of one person.
     bob.w.send(&C2S::AnswerEvent { channel: ch, id: eid, answer: Some(RsvpAnswer::Going) }).await.unwrap();

@@ -18,6 +18,9 @@ use voxa_proto::*;
 use crate::config::Config;
 use crate::store::*;
 mod features;
+mod invitations;
+mod sign_in;
+use sign_in::{Grant, PendingLogin};
 pub use features::TransferSlot;
 use voxa_proto::transfers::{Rate, TransferLimits};
 
@@ -92,10 +95,12 @@ pub struct Session {
     private_share: Option<features::PrivateShare>,
     /// Channels whose calendar this client has open (it gets every change).
     pub calendar_subs: HashSet<ChannelId>,
-    /// Signed in to the identity's account (1.25.0+), and with the authenticator app (or a
-    /// remembered device that was).
+    invitations: invitations::Inbox,
+    invite_budget: (f32, Instant),
     /// "View as" (1.30.0+): the server groups this person previews the server as.
     pub view_as: Option<Vec<GroupId>>,
+    /// Account enrolment is per identity; authentication is per connection.
+    enrolled: bool,
     pub signed_in: bool,
     pub mfa_ok: bool,
     /// Signed in with a temporary password from an administrator's reset (1.25.1+).
@@ -161,6 +166,9 @@ pub struct State {
     pub channels: BTreeMap<ChannelId, ChannelRec>,
     pub groups: BTreeMap<GroupId, GroupInfo>,
     pub sessions: HashMap<ClientId, Session>,
+    /// Identity proof alone does not make an account holder online. Keep these out
+    /// of all session lookups, broadcasts, private queues, voice and bulk access.
+    pending: HashMap<ClientId, PendingLogin>,
     // Keep numeric IDs reserved until outstanding authenticated work for that
     // session has also finished (bulk transfers, web requests, GIF workers).
     issued: HashMap<ClientId, std::sync::Weak<Notify>>,
@@ -354,7 +362,7 @@ const MAX_CAMERA_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
 /// The Voxa client released together with this server: the oldest one it accepts when
 /// `require_latest_client` is on (newer releases found on GitHub raise it).
-pub const MIN_CLIENT_VERSION: &str = "1.40.0";
+pub const MIN_CLIENT_VERSION: &str = "1.42.0";
 
 /// Offline direct messages: how many may wait per person, and for how many days.
 pub const MAX_OFFLINE_WAITING: usize = 100;
@@ -454,6 +462,11 @@ impl State {
     pub fn send(&self, id: ClientId, msg: S2C) {
         if let Some(s) = self.sessions.get(&id) {
             s.tx.send(Out::Msg(msg));
+        } else if matches!(msg, S2C::Error(_)) {
+            // A rate limit or password preparation error before Welcome.
+            if let Some(p) = self.pending.get(&id) {
+                p.tx.send(Out::Msg(msg));
+            }
         }
     }
 
@@ -579,24 +592,25 @@ impl State {
     pub fn limit_reason(&self, s: &Session, raw: u64) -> Option<&'static str> {
         // After an administrator's reset, signing in with the temporary password is not
         // enough: the password must be changed first.
-        let r = self.limit_reason_for(s.signed_in && !s.must_change, s.mfa_ok, raw);
+        let r = self.limit_reason_for(s.enrolled, s.signed_in && !s.must_change, s.mfa_ok, raw);
         if r.is_some() && s.signed_in && s.must_change {
             return Some("An administrator reset your password: choose a new one to get your permissions.");
         }
         r
     }
 
-    pub fn limit_reason_for(&self, signed_in: bool, mfa_ok: bool, raw: u64) -> Option<&'static str> {
+    fn limit_reason_for(&self, enrolled: bool, signed_in: bool, mfa_ok: bool, raw: u64) -> Option<&'static str> {
         let staff = self.is_staff(raw);
         let required = match self.account_policy.mode {
-            AccountMode::Off | AccountMode::Optional => return None,
+            AccountMode::Off => return None,
+            AccountMode::Optional => enrolled,
             AccountMode::Required => true,
-            AccountMode::RequiredForStaff => staff,
+            AccountMode::RequiredForStaff => staff || enrolled,
         };
         if required && !signed_in {
             return Some("This server asks you to sign in to your account (or make one) before you get your permissions.");
         }
-        if staff && self.account_policy.mfa_for_staff && !mfa_ok {
+        if staff && self.account_policy.mode != AccountMode::Optional && self.account_policy.mfa_for_staff && !mfa_ok {
             return Some("Your permissions need an authenticator app (MFA) on your account: set it up, or sign in with your code.");
         }
         None
@@ -969,6 +983,7 @@ impl Server {
                 channels,
                 groups,
                 sessions: HashMap::new(),
+                pending: HashMap::new(),
                 issued: HashMap::new(),
                 transfer_limits: limits,
                 server_icon: store.preference("server_icon")?,
@@ -1184,6 +1199,9 @@ impl Server {
             if let Some(p) = server_password {
                 self.verify_ahead(ip, p, h).await?;
             }
+            if !server_password.is_some_and(|p| self.pw_verified(p, h)) {
+                return Err("Invalid server password".into());
+            }
         }
         if let (Some(h), Some(p)) = (&channel_hash, channel_password) {
             self.verify_ahead(ip, p, h).await?;
@@ -1193,6 +1211,9 @@ impl Server {
 
     /// Does the slow password work of a message before it is handled under the lock.
     pub async fn prepare(&self, me: ClientId, msg: &C2S) -> Res {
+        if let Some(p) = self.state.lock().pending.get(&me) {
+            p.accepts(msg)?;
+        }
         match msg {
             C2S::SwitchChannel { channel, password: Some(pw) } => {
                 let (ip, hash) = {
@@ -1227,8 +1248,13 @@ impl Server {
         static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let (ip, uid) = {
             let st = self.state.lock();
-            let Some(s) = st.sessions.get(&me) else { return Ok(()) };
-            (s.ip, s.info.uid.clone())
+            if let Some(s) = st.sessions.get(&me) {
+                (s.ip, s.info.uid.clone())
+            } else if let Some(p) = st.pending.get(&me) {
+                (p.ip, p.uid.clone())
+            } else {
+                return Err("Disconnected".into());
+            }
         };
         let hash = match db(self.store.account(&uid))? {
             Some(a) => a.password_hash,
@@ -1267,14 +1293,35 @@ impl Server {
                 PROTOCOL_VERSION
             ));
         }
-        // The ban list is read before the state is locked (database work).
-        let ban = self.find_ban(Some(&uid), Some(ip));
         let mut st = self.state.lock();
         if let Some(h) = &st.settings.password_hash {
             if !server_password.as_deref().map(|p| self.pw_verified(p, h)).unwrap_or(false) {
                 return Err("Invalid server password".into());
             }
         }
+        // Remember which password hashes were verified, never the supplied passwords.
+        let channel_hash = default_channel.as_deref().map(join::parse)
+            .and_then(|(_, _, path)| find_channel_by_path(&st, path))
+            .and_then(|id| st.channels.get(&id)?.password_hash.clone())
+            .filter(|h| default_channel_password.as_deref().is_some_and(|pw| self.pw_verified(pw, h)));
+        st.issued.retain(|_, v| v.strong_count() > 0);
+        let id = (1..=u16::MAX).find(|i| !st.issued.contains_key(i)).ok_or("No free client slots")?;
+        st.issued.insert(id, Arc::downgrade(&close));
+        let attempt = PendingLogin {
+            uid, ip, tx, web, nickname, version, platform, default_channel, channel_hash,
+            server_hash: st.settings.password_hash.clone(),
+            started: Instant::now(), budget: (CHAT_BURST, Instant::now()),
+        };
+        self.admit(&mut st, id, attempt, None)
+    }
+
+    /// Recheck access under the same lock that publishes the session. A password
+    /// prompt can be open for several minutes; none of these checks is a reservation.
+    fn admit(&self, st: &mut State, id: ClientId, attempt: PendingLogin, grant: Option<Grant>) -> Res<ClientId> {
+        attempt.check(st)?;
+        let uid = attempt.uid.clone();
+        let ip = attempt.ip;
+        let ban = self.find_ban(Some(&uid), Some(ip));
         let mut record = db(self.store.get_client(&uid))?.unwrap_or_else(|| ClientRecord {
             uid: uid.clone(),
             nickname: String::new(),
@@ -1290,10 +1337,6 @@ impl Server {
             record.server_groups.push(st.settings.default_server_group);
         }
         let group_perms = record.server_groups.iter().fold(0, |a, g| a | st.group_perms(*g));
-        // Not signed in yet: what the account rules allow (Guest's, if they want a sign-in).
-        let raw_perms = group_perms | self.store.client_perms(&uid).unwrap_or(0);
-        let limited_now = st.limit_reason_for(false, false, raw_perms).is_some();
-        let (view_groups, view_perms) = if limited_now { (vec![GROUP_GUEST], st.group_perms(GROUP_GUEST)) } else { (record.server_groups.clone(), raw_perms) };
         // Server administrators cannot be locked out by a ban (e.g. on a shared address).
         if let Some(ban) = ban.filter(|_| group_perms & perm::SERVER_EDIT == 0) {
             let until = ban.expires.map(|e| format!(" (expires in {} min)", (e.saturating_sub(now_unix())) / 60 + 1)).unwrap_or_default();
@@ -1302,21 +1345,26 @@ impl Server {
         if st.sessions.len() as u32 >= st.settings.max_clients && group_perms & perm::IGNORE_SERVER_MAXCLIENTS == 0 {
             return Err("The server is full".into());
         }
-        // Same identity connected twice: drop the stale session (TeamSpeak-like reconnect).
-        // The web page and the desktop client are separate sessions and do not replace each other.
-        if st.sessions.values().any(|s| s.info.uid == uid && s.web == web) {
-            if let Some(old) = st.sessions.values().find(|s| s.info.uid == uid && s.web == web).map(|s| s.info.id) {
-                drop(st);
-                self.kick_session(old, LeaveReason::Disconnected("Reconnected".into()));
-                st = self.state.lock();
+        let enrolled = db(self.store.account(&uid))?.is_some();
+        if enrolled && st.account_policy.mode != AccountMode::Off && grant.is_none() {
+            if voxa_proto::update::is_newer(MIN_CLIENT_VERSION, &attempt.version) {
+                return Err(format!("{UPDATE_REQUIRED}Update Voxa to {MIN_CLIENT_VERSION} or newer to sign in to your account."));
             }
+            attempt.tx.send(Out::Msg(S2C::SignInRequired { uid, server: st.settings.name.clone() }));
+            st.pending.insert(id, attempt);
+            return Ok(id);
         }
+        let PendingLogin { tx, web, nickname, version, platform, default_channel, channel_hash, .. } = attempt;
+        let close = tx.close.clone();
+        let signed_in = grant.is_some();
+        let Grant { mfa, must_change, token } = grant.unwrap_or_default();
+        let extra_perms = db(self.store.client_perms(&uid))?;
+        let raw_perms = group_perms | extra_perms;
+        let limited_now = st.limit_reason_for(enrolled, signed_in && !must_change, mfa, raw_perms).is_some();
+        let (view_groups, view_perms) = if limited_now { (vec![GROUP_GUEST], st.group_perms(GROUP_GUEST)) } else { (record.server_groups.clone(), raw_perms) };
         let wanted = sanitize_nick(&nickname);
-        let nickname = self.unique_nickname(&st, &wanted, &uid);
+        let nickname = self.unique_nickname(st, &wanted, &uid);
         let renamed = (nickname != wanted).then(|| wanted.clone());
-        st.issued.retain(|_, v| v.strong_count() > 0);
-        let id = (1..=u16::MAX).find(|i| !st.issued.contains_key(i)).ok_or("No free client slots")?;
-        st.issued.insert(id, Arc::downgrade(&close));
 
         // Join options (stay out of channels, invisible), then the channel path.
         let (no_channel, invisible, path) = default_channel.as_deref().map(join::parse).map(|(a, b, p)| (a, b, p.to_string())).unwrap_or((false, false, String::new()));
@@ -1328,8 +1376,7 @@ impl Server {
                 let c = &st.channels[&ch];
                 let pw_ok = match &c.password_hash {
                     None => true,
-                    Some(h) => default_channel_password.as_deref().map(|p| self.pw_verified(p, h)).unwrap_or(false)
-                        || view_perms & perm::CHANNEL_JOIN_IGNORE_PASSWORD != 0,
+                    Some(h) => channel_hash.as_ref() == Some(h) || view_perms & perm::CHANNEL_JOIN_IGNORE_PASSWORD != 0,
                 };
                 let full = c.info.max_clients.map(|m| st.clients_in(ch) as u32 >= m).unwrap_or(false)
                     && view_perms & perm::CHANNEL_JOIN_IGNORE_MAXCLIENTS == 0;
@@ -1396,8 +1443,11 @@ impl Server {
             voice: VoiceSetup { key: voice_key, udp_port: self.cfg.port },
             bulk_token,
         };
-        tx.send(Out::Msg(welcome));
         let blocks: Vec<String> = db(self.store.preference(&format!("dm-blocks:{uid}")))?;
+        tx.send(Out::Msg(welcome));
+        if let Some(token) = token {
+            tx.send(Out::Msg(S2C::AccountToken(token)));
+        }
         if !voxa_proto::update::is_newer("1.40.0", &info.version) {
             tx.send(Out::Msg(S2C::TransferLimits(st.transfer_limits)));
             tx.send(Out::Msg(S2C::ServerIcon(st.server_icon.clone())));
@@ -1412,7 +1462,6 @@ impl Server {
                 info.nickname
             ))));
         }
-        let extra_perms = self.store.client_perms(&uid).unwrap_or(0);
         if !voxa_proto::update::is_newer("1.4.0", &info.version) {
             tx.send(Out::Msg(S2C::YourPerms(extra_perms)));
         }
@@ -1504,10 +1553,13 @@ impl Server {
                 transfers_running: Default::default(),
                 private_share: None,
                 calendar_subs: HashSet::new(),
+                invitations: Default::default(),
+                invite_budget: (MAX_EVENT_INVITEES as f32, Instant::now()),
                 view_as: None,
-                signed_in: false,
-                mfa_ok: false,
-                must_change: false,
+                enrolled,
+                signed_in,
+                mfa_ok: mfa,
+                must_change,
                 told_limited: limited_now,
                 viewers: HashSet::new(),
                 last_keyframe_req: None,
@@ -1535,6 +1587,7 @@ impl Server {
                 s.tx.send(Out::Msg(S2C::HiddenChannels(st.hidden.iter().map(|(c, g)| (*c, g.clone())).collect())));
             }
         }
+        self.restore_invitations(st, id);
         // Everyone who can see the newcomer is told (invisible people stay unseen).
         let joined = st.sessions[&id].info.clone();
         let sub = &st.sessions[&id];
@@ -1624,6 +1677,9 @@ impl Server {
     /// Removes a session and tells everyone. Safe to call more than once.
     pub fn remove_session(&self, id: ClientId, reason: LeaveReason) {
         let mut st = self.state.lock();
+        if st.pending.remove(&id).is_some() {
+            return;
+        }
         // Only people who could see them are told they left.
         let told: Vec<ClientId> = match st.sessions.get(&id) {
             Some(sub) => st.sessions.values().filter(|v| v.info.id != id && st.sees(v, sub)).map(|v| v.info.id).collect(),
@@ -1642,7 +1698,11 @@ impl Server {
         for v in told {
             st.send(v, S2C::ClientLeft { id, reason: reason.clone() });
         }
+        let channel_count = st.channels.len();
         self.cleanup_temporary(&mut st, s.info.channel);
+        if st.channels.len() != channel_count {
+            self.refresh_invitations(&mut st);
+        }
     }
 
     /// Sends a final message, closes the connection and removes the session.
@@ -1683,6 +1743,10 @@ impl Server {
 
     pub fn handle(&self, me: ClientId, msg: C2S) {
         let mut st = self.state.lock();
+        if st.pending.contains_key(&me) {
+            self.handle_pending(&mut st, me, msg);
+            return;
+        }
         if !st.sessions.contains_key(&me) {
             return;
         }
@@ -1697,6 +1761,7 @@ impl Server {
             st.prune_view_as();
             self.prune_media(&mut st);
             st.apply_visibility(b, |st, s| self.account_state(st, s));
+            self.refresh_invitations(&mut st);
         }
         drop(st);
         for (id, reason) in kicks {
@@ -2106,27 +2171,13 @@ impl Server {
                 cal.events.retain(|e| e.calendar != id);
                 Ok(())
             }),
-            C2S::SaveEvent { channel, event } => self.calendar_edit(st, me, channel, perm::CALENDAR_EVENTS, |cal, uid, name| save_event(cal, event, uid, name).map(|_| ())),
-            C2S::SaveServerEvent { event, meet } => {
-                // The channel to meet in must exist (and not be a separator).
-                if let Some(m) = meet {
-                    match st.channels.get(&m) {
-                        Some(c) if m != NO_CHANNEL && voxa_proto::spacer(&c.info.name).is_none() => {}
-                        _ => return Err("That channel does not exist".into()),
-                    }
-                }
-                let store = &self.store;
-                self.calendar_edit(st, me, SERVER_CALENDAR, perm::CALENDAR_EVENTS, move |cal, uid, name| {
-                    let id = save_event(cal, event, uid, name)?;
-                    let mut places = db(store.calendar_meet())?;
-                    // Also drops places of events that are gone (deleted or long over).
-                    places.retain(|(e, _)| *e != id && cal.events.iter().any(|x| x.id == *e));
-                    if let Some(m) = meet {
-                        places.push((id, m));
-                    }
-                    db(store.save_calendar_meet(&places))
-                })
+            C2S::SaveEvent { channel, event } => self.arrange(st, me, channel, invitations::Event::Save(event, None), Vec::new()),
+            C2S::SaveServerEvent { event, meet } => self.arrange(st, me, SERVER_CALENDAR, invitations::Event::Save(event, meet), Vec::new()),
+            C2S::SaveEventWithInvites { channel, event, meet, invitees } => {
+                self.arrange(st, me, channel, invitations::Event::Save(event, meet), invitees)
             }
+            C2S::InviteToEvent { channel, id, invitees } => self.arrange(st, me, channel, invitations::Event::Existing(id), invitees),
+            C2S::DismissEventInvite { channel, id } => self.dismiss_invitation(st, me, channel, id),
             C2S::DeleteEvent { channel, id } => self.calendar_edit(st, me, channel, perm::CALENDAR_EVENTS, |cal, _, _| {
                 let before = cal.events.len();
                 cal.events.retain(|e| e.id != id);
@@ -2137,7 +2188,7 @@ impl Server {
             }),
             C2S::AnswerEvent { channel, id, answer } => self.calendar_edit(st, me, channel, perm::CALENDAR_RSVP, |cal, uid, name| {
                 let e = cal.events.iter_mut().find(|e| e.id == id).ok_or("Event not found")?;
-                if e.start + e.duration_min as u64 * 60 < now_unix() {
+                if e.ends_at() <= now_unix() {
                     return Err("This event is over".into());
                 }
                 e.rsvps.retain(|r| r.uid != uid);
@@ -2345,7 +2396,7 @@ impl Server {
     /// nobody with server-wide permissions the actor lacks (e.g. a moderator cannot ban
     /// an administrator, even with "edit server" rights).
     fn check_outranks(&self, st: &State, actor: &Session, target: &Session) -> Res {
-        Self::outranks(st.server_perms(actor), st.server_perms(target))
+        Self::outranks(st.server_perms(actor), st.raw_server_perms(target))
     }
 
     fn outranks(actor: u64, target: u64) -> Res {
@@ -3206,16 +3257,20 @@ impl Server {
         Ok(())
     }
 
-    /// Server-wide permissions of an identity, online or not.
-    /// Whether an identity holds the server administrator right (Edit virtual server).
-    pub fn is_server_admin(&self, uid: &str) -> bool {
+    /// Only an administrator who needs no further verification may pin the web
+    /// origin at the identity step. Other admins pin it after account sign-in.
+    pub fn identity_is_enough_for_admin(&self, uid: &str) -> bool {
         let st = self.state.lock();
-        self.perms_of_uid(&st, uid) & perm::SERVER_EDIT != 0
+        let raw = self.perms_of_uid(&st, uid);
+        raw & perm::SERVER_EDIT != 0 && st.limit_reason_for(!matches!(self.store.account(uid), Ok(None)), false, false, raw).is_none()
     }
 
+    /// An administrative action must respect the target's actual rank, online or not.
     fn perms_of_uid(&self, st: &State, uid: &str) -> u64 {
         if let Some(s) = st.sessions.values().find(|s| s.info.uid == uid) {
-            return st.server_perms(s);
+            // Limiting an admin to Guest or previewing a lower rank must never let
+            // someone else reset their account or change their permissions.
+            return st.raw_server_perms(s);
         }
         let groups = self.store.get_client(uid).ok().flatten().map(|c| c.server_groups).unwrap_or_default();
         groups.iter().fold(self.store.client_perms(uid).unwrap_or(0), |acc, g| acc | st.group_perms(*g))
@@ -3724,6 +3779,9 @@ impl Server {
             warn!("video message cleanup failed: {e:#}");
         }
         let cutoff = now_unix().saturating_sub(OFFLINE_DAYS * 86_400);
+        if let Err(e) = self.store.purge_invitations_before(cutoff) {
+            warn!("event invitation cleanup failed: {e:#}");
+        }
         match self.store.purge_offline_before(cutoff) {
             Ok(n) if n > 0 => info!("removed {n} undelivered offline message(s) older than {OFFLINE_DAYS} days"),
             Err(e) => warn!("offline message cleanup failed: {e:#}"),
@@ -3931,11 +3989,8 @@ impl Server {
         }
     }
 
-    /// Changes a channel's calendar (needs `bit` there, and seeing it), saves it and sends
-    /// it to everyone who has it open. Events that ended over 30 days ago are dropped.
-    /// SERVER_CALENDAR is the server calendar: the permissions of the server groups (and
-    /// personal ones) count, wherever one is.
-    fn calendar_edit(&self, st: &mut State, me: ClientId, ch: ChannelId, bit: u64, f: impl FnOnce(&mut ChannelCalendar, &str, &str) -> Res) -> Res {
+    /// Same permissions and limits for creating, editing, inviting and answering.
+    fn editable_calendar(&self, st: &mut State, me: ClientId, ch: ChannelId, bit: u64) -> Res<ChannelCalendar> {
         let s = st.session(me)?;
         let server = ch == SERVER_CALENDAR;
         if server && !s.client_at_least("1.31.0") {
@@ -3950,15 +4005,39 @@ impl Server {
         if !server {
             self.calendar_reach(st, s, ch)?;
         }
-        let (uid, name) = (s.info.uid.clone(), s.info.nickname.clone());
         st.spend_chat(me)?;
-        let mut cal = db(self.store.calendar(ch))?;
-        f(&mut cal, &uid, &name)?;
+        db(self.store.calendar(ch))
+    }
+
+    fn calendar_edit(&self, st: &mut State, me: ClientId, ch: ChannelId, bit: u64, f: impl FnOnce(&mut ChannelCalendar, &str, &str) -> Res) -> Res {
+        let mut cal = self.editable_calendar(st, me, ch, bit)?;
+        let user = &st.session(me)?.info;
+        f(&mut cal, &user.uid, &user.nickname)?;
+        Self::order_calendar(&mut cal);
+        // Someone may answer from the calendar without first opening the
+        // invitation. Clear that reference durably, even if they later undo the RSVP.
+        let mut updated = Vec::new();
+        if bit == perm::CALENDAR_RSVP {
+            let mut inbox = db(self.store.invitations(&user.uid))?;
+            let before = inbox.len();
+            inbox.retain(|i| i.channel != ch || !cal.events.iter().any(|e| e.id == i.id && e.rsvps.iter().any(|r| r.uid == user.uid)));
+            if inbox.len() != before {
+                updated.push((user.uid.clone(), inbox));
+            }
+        }
+        db(self.store.save_calendar_changes(Some((ch, &cal)), None, &updated))?;
+        self.calendar_changed(st, ch, &cal)
+    }
+
+    fn order_calendar(cal: &mut ChannelCalendar) {
         let now = now_unix();
-        cal.events.retain(|e| e.start + e.duration_min as u64 * 60 + 30 * 86_400 > now);
+        cal.events.retain(|e| e.ends_at() > now.saturating_sub(30 * 86_400));
         cal.events.sort_by_key(|e| e.start);
-        db(self.store.save_calendar(ch, &cal))?;
-        if server {
+    }
+
+    fn calendar_changed(&self, st: &mut State, ch: ChannelId, cal: &ChannelCalendar) -> Res {
+        self.calendar_invites_changed(st, ch, cal);
+        if ch == SERVER_CALENDAR {
             let to: Vec<ClientId> = st.sessions.values().filter(|x| x.calendar_subs.contains(&ch) && st.server_perms(x) & perm::CALENDAR_VIEW != 0).map(|x| x.info.id).collect();
             for c in to {
                 let msg = self.server_calendar_msg(st, c)?;
@@ -4183,6 +4262,8 @@ fn named_channel(msg: &C2S) -> Option<ChannelId> {
         | C2S::RenameCalendar { channel, .. }
         | C2S::DeleteCalendar { channel, .. }
         | C2S::SaveEvent { channel, .. }
+        | C2S::SaveEventWithInvites { channel, .. }
+        | C2S::InviteToEvent { channel, .. }
         | C2S::DeleteEvent { channel, .. }
         | C2S::AnswerEvent { channel, .. } => Some(*channel),
         C2S::SaveServerEvent { meet: Some(channel), .. } => Some(*channel),
@@ -4200,6 +4281,8 @@ fn names_no_channel(msg: &C2S) -> bool {
             | C2S::RenameCalendar { .. }
             | C2S::DeleteCalendar { .. }
             | C2S::SaveEvent { .. }
+            | C2S::SaveEventWithInvites { .. }
+            | C2S::InviteToEvent { .. }
             | C2S::DeleteEvent { .. }
             | C2S::AnswerEvent { .. }
     );
@@ -4404,7 +4487,7 @@ impl Server {
     }
 
     /// A wrong password or code: counts towards locking the account for a while.
-    fn account_failed(&self, uid: &str, mut rec: AccountRec, what: &str) -> Res {
+    fn account_failed<T>(&self, uid: &str, mut rec: AccountRec, what: &str) -> Res<T> {
         rec.failures += 1;
         if rec.failures >= ACCOUNT_MAX_FAILURES {
             rec.failures = 0;
@@ -4519,11 +4602,12 @@ impl Server {
                 // Turning accounts on for staff must not lock out the one doing it.
                 let raw = st.raw_server_perms(s);
                 let staff = st.is_staff(raw);
-                let requires = matches!(p.mode, AccountMode::Required) || (matches!(p.mode, AccountMode::RequiredForStaff) && staff);
+                let requires = (s.enrolled && p.mode != AccountMode::Off)
+                    || p.mode == AccountMode::Required || (p.mode == AccountMode::RequiredForStaff && staff);
                 if requires && (!s.signed_in || s.must_change) {
                     return Err("Make an account and sign in first (you would lose your own permissions)".into());
                 }
-                if requires && staff && p.mfa_for_staff && !s.mfa_ok {
+                if requires && p.mode != AccountMode::Optional && staff && p.mfa_for_staff && !s.mfa_ok {
                     return Err("Set up an authenticator app (MFA) and sign in with it first (you would lose your own permissions)".into());
                 }
                 db(self.store.save_account_policy(&p))?;
@@ -4555,58 +4639,18 @@ impl Server {
                 let rec = AccountRec { username: username.clone(), password_hash: self.pw_hash(&password), created: now, ..Default::default() };
                 self.save_account(&uid, &rec)?;
                 info!("{uid} made the account {username}");
+                for session in st.sessions.values_mut().filter(|s| s.info.uid == uid) {
+                    session.enrolled = true;
+                }
                 self.signed_in(st, me, false, false);
                 Ok(())
             }
-            C2S::SignIn { username, password, code, remember } => {
-                let s = st.session(me)?;
-                let uid = s.info.uid.clone();
-                let wrong = "Wrong username or password (or the account belongs to another identity)";
-                let owner = db(self.store.account_uid(username.trim()))?;
-                let Some(mut rec) = db(self.store.account(&uid))?.filter(|_| owner.as_deref() == Some(uid.as_str())) else {
-                    return Err(wrong.into());
-                };
-                Self::check_lock(&rec)?;
-                if !self.pw_verified(&password, &rec.password_hash) {
-                    return self.account_failed(&uid, rec, wrong);
-                }
-                let mut mfa = false;
-                if rec.totp.is_some() {
-                    match code.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-                        None => return Err("Enter the code from your authenticator app (or a recovery code)".into()),
-                        Some(c) if Self::second_factor(&mut rec, c) => mfa = true,
-                        Some(_) => return self.account_failed(&uid, rec, "That code is not right"),
-                    }
-                }
-                rec.failures = 0;
-                if remember {
-                    let token = acc::new_token();
-                    rec.tokens.retain(|(_, until)| *until > now);
-                    rec.tokens.push((acc::sha256_hex(&token), now + TOKEN_DAYS * 86_400));
-                    // At most 10 remembered devices: the oldest go.
-                    if rec.tokens.len() > 10 {
-                        let extra = rec.tokens.len() - 10;
-                        rec.tokens.drain(..extra);
-                    }
+            login @ (C2S::SignIn { .. } | C2S::ResumeAccount(_)) => {
+                let grant = self.authenticate(&st.session(me)?.info.uid, login)?;
+                if let Some(token) = grant.token {
                     st.send(me, S2C::AccountToken(token));
                 }
-                self.save_account(&uid, &rec)?;
-                self.signed_in(st, me, mfa, rec.must_change);
-                Ok(())
-            }
-            C2S::ResumeAccount(token) => {
-                let uid = st.session(me)?.info.uid.clone();
-                let Some(mut rec) = db(self.store.account(&uid))? else { return Err("This device's sign-in has expired: sign in again".into()) };
-                let h = acc::sha256_hex(token.trim());
-                rec.tokens.retain(|(_, until)| *until > now);
-                if !rec.tokens.iter().any(|(t, _)| acc::same(t, &h)) {
-                    let _ = self.save_account(&uid, &rec);
-                    return Err("This device's sign-in has expired: sign in again".into());
-                }
-                self.save_account(&uid, &rec)?;
-                // A device is only remembered after a full sign-in (with MFA if it is on).
-                let mfa = rec.totp.is_some();
-                self.signed_in(st, me, mfa, rec.must_change);
+                self.signed_in(st, me, grant.mfa, grant.must_change);
                 Ok(())
             }
             C2S::SignOut(token) => {
@@ -4766,27 +4810,8 @@ impl Server {
                 Ok(())
             }
             C2S::ResetPassword { username, code, password } => {
-                let wrong = "That recovery code is not right";
-                // Anyone may try this for any username: wrong codes are rate limited but do not
-                // lock the account (that would let strangers lock its owner out).
                 st.spend_chat(me)?;
-                let Some(uid) = db(self.store.account_uid(username.trim()))? else { return Err(wrong.into()) };
-                let Some(mut rec) = db(self.store.account(&uid))? else { return Err(wrong.into()) };
-                if !valid_account_password(&password) {
-                    return Err("A password needs at least 10 characters".into());
-                }
-                let digest = acc::sha256_hex(&acc::normalize_code(&code));
-                let Some(i) = rec.recovery.iter().position(|r| acc::same(r, &digest)) else {
-                    return Err(wrong.into());
-                };
-                rec.recovery.remove(i);
-                rec.password_hash = self.pw_hash(&password);
-                rec.must_change = false;
-                rec.tokens.clear();
-                rec.failures = 0;
-                rec.locked_until = 0;
-                self.save_account(&uid, &rec)?;
-                info!("the password of account {} was reset with a recovery code", rec.username);
+                self.recover_password(&st.session(me)?.info.uid, &username, &code, &password)?;
                 st.send(me, S2C::Notice("Your password was reset. Sign in with the new one.".into()));
                 self.send_account_state(st, me);
                 Ok(())

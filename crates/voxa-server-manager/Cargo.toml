@@ -14,8 +14,8 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "clipboard"] }
 egui = "0.37.0"
 rfd = "0.18.0"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tray-icon = "0.26.1"
 unicode-bidi = "0.3.18"
 voxa-proto = { path = "../voxa-proto", features = ["update","native-ui"] }

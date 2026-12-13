@@ -19,10 +19,14 @@ struct User {
     w: SecureWriter<W>,
     id: ClientId,
     uid: String,
+    invitations: Vec<EventInvitation>,
 }
 
 async fn login(addr: &str, nick: &str) -> User {
-    let kp = KeyPair::generate();
+    login_as(addr, nick, &KeyPair::generate()).await
+}
+
+async fn login_as(addr: &str, nick: &str, kp: &KeyPair) -> User {
     let s = TcpStream::connect(addr).await.unwrap();
     let (r, w) = s.into_split();
     let sec = transport::connect(r, w, &kp.private).await.unwrap();
@@ -40,8 +44,16 @@ async fn login(addr: &str, nick: &str) -> User {
     .unwrap();
     let S2C::Welcome { your_id, your_uid, .. } = r.recv::<S2C>().await.unwrap() else { panic!("refused") };
     w.send(&C2S::Hardware(vec![hardware_token("x", nick)])).await.unwrap();
-    while let Ok(Ok(_)) = timeout(Duration::from_millis(400), r.recv::<S2C>()).await {}
-    User { r, w, id: your_id, uid: your_uid }
+    w.send(&C2S::Ping(123)).await.unwrap();
+    let mut invitations = Vec::new();
+    loop {
+        match timeout(Duration::from_secs(5), r.recv::<S2C>()).await.unwrap().unwrap() {
+            S2C::EventInvitations(list) => invitations = list,
+            S2C::Pong(123) => break,
+            _ => {}
+        }
+    }
+    User { r, w, id: your_id, uid: your_uid, invitations }
 }
 
 async fn wait<T>(u: &mut User, secs: u64, mut f: impl FnMut(S2C) -> Option<T>) -> Option<T> {
@@ -172,8 +184,24 @@ async fn main() {
     println!("5. the event changed (answers kept); its place went with the channel");
 
     // Removing people: only offline ones, only by admins, never yourself.
-    let carol = login(&addr, "Carol").await;
+    let carol_key = KeyPair::generate();
+    let carol = login_as(&addr, "Carol", &carol_key).await;
     let carol_uid = carol.uid.clone();
+    let cid = carol.id;
+    drop(carol);
+    wait(&mut alice, 5, |m| matches!(m, S2C::ClientLeft {id,..} if id == cid).then_some(())).await.unwrap();
+    alice.w.send(&C2S::InviteToEvent { channel: SERVER_CALENDAR, id: eid, invitees: vec![carol_uid.clone()] }).await.unwrap();
+    wait(&mut alice, 5, |m| matches!(m, S2C::EventInvitesSent { sent: 1, skipped: 0 }).then_some(())).await.expect("not queued");
+    let mut carol = login_as(&addr, "Carol", &carol_key).await;
+    assert!(matches!(&carol.invitations[..], [i] if i.channel == SERVER_CALENDAR && i.id == eid && i.from_uid == alice.uid));
+    carol.w.send(&C2S::DismissEventInvite { channel: SERVER_CALENDAR, id: eid }).await.unwrap();
+    wait(&mut carol, 5, |m| matches!(m, S2C::EventInvitations(v) if v.is_empty()).then_some(())).await.expect("not dismissed");
+    let cid = carol.id;
+    drop(carol);
+    wait(&mut alice, 5, |m| matches!(m, S2C::ClientLeft {id,..} if id == cid).then_some(())).await.unwrap();
+    let carol = login_as(&addr, "Carol", &carol_key).await;
+    assert!(carol.invitations.is_empty(), "the dismissed invitation was repeated");
+    println!("6. the invited offline person got the invitation after connecting, and dismissal survived reconnect");
     drop(carol);
     tokio::time::sleep(Duration::from_millis(800)).await;
     bob.w.send(&C2S::ForgetClient(carol_uid.clone())).await.unwrap();

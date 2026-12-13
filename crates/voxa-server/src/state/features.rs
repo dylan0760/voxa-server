@@ -180,6 +180,9 @@ impl Server {
         for (a, b, stream) in ended {
             st.end_media(a, b, stream);
         }
+        if block {
+            self.block_invitations(st, &owner, &uid)?;
+        }
         Ok(())
     }
 

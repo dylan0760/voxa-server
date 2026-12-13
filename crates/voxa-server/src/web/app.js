@@ -583,6 +583,8 @@
   async function showLogin(error) {
     if (es) { es.close(); es = null; }
     S.connected = false;
+    S.signingIn = false;
+    closeDialogs(true);
     let info = {};
     try { info = await (await fetch('/api/challenge', { cache: 'no-store' })).json(); } catch (_) { /* offline */ }
     let channels = [];
@@ -725,6 +727,8 @@
   function stopped(title, text) {
     if (es) { es.close(); es = null; }
     S.connected = false;
+    S.signingIn = false;
+    closeDialogs(true);
     dialog(title, el('p', null, text), [
       { label: T('Sign out'), onClick: signOut },
       { label: T('Reconnect'), primary: true, onClick: () => connect() },
@@ -755,7 +759,26 @@
 
   function handle(kind, v) {
     switch (kind) {
+      case 'SignInRequired': {
+        // The identity is known, but the server hasn't admitted the page. In
+        // particular there are no channels, people or queued messages to draw.
+        S.connected = false;
+        S.signingIn = true;
+        closeDialogs(true);
+        S.uid = v.uid;
+        S.account = { signed_in: false, username: null };
+        S.accountPolicy = null;
+        S.recoveryCodes = S.mfaSetup = S.afterCreate = null;
+        put($('#root'), el('div', { class: 'login' }, el('div', { class: 'login-card' }, el('h1', null, v.server), el('p', null, T('Sign in')))));
+        const tok = localStorage.getItem(accountKey());
+        if (tok) send({ ResumeAccount: tok }); else accountDialog();
+        break;
+      }
       case 'Welcome': {
+        S.signingIn = false;
+        S.recoveryCodes = S.mfaSetup = S.afterCreate = null;
+        S.eventInvites = new Set();
+        S.dms = []; S.people = []; S.peopleAsked = 0; S.tab = 'channel'; S.extra = 0;
         S.games.clear();
         S.blocks.clear();
         S.serverIcon = null;
@@ -769,9 +792,7 @@
         S.logs = new Map();
         S.presences = new Map();
         S.editing = null;
-        S.account = null; S.accountPolicy = null; S.hidden = new Map(); S.accountResumed = false; S.accountPrompted = false;
-        // A remembered browser signs in before anything else is asked for.
-        { const tok = localStorage.getItem(accountKey()); if (tok) { S.accountResumed = true; send({ ResumeAccount: tok }); } }
+        S.account = null; S.accountPolicy = null; S.hidden = new Map(); S.accountPrompted = false;
         avatars.clear();
         S.connected = true;
         S.msgDirty = true;
@@ -793,15 +814,16 @@
       case 'Playing': if(v.game)S.games.set(v.client,v.game);else S.games.delete(v.client);break;
       case 'DmBlocks': S.blocks=new Set(v);break;
       case 'Refused':
-        stopped(T('Could not join the server'), v);
+        stopped(T('Could not join the server'), T(v));
         break;
       case 'Kicked':
         stopped(T('Disconnected'), T('You ') + leaveText(v) + '.');
         break;
       case 'Error':
-        if (/sign-in has expired/.test(v)) { localStorage.removeItem(accountKey()); if (S.account && S.account.limited && !S.accountDlg) accountDialog(); }
+        if (/sign-in has expired/.test(v)) localStorage.removeItem(accountKey());
+        if (S.signingIn && !S.accountDlg) accountDialog();
         if (S.accountDlg) S.accountDlg.error(T(v));
-        toast(T(v), 'bad');
+        else toast(T(v), 'bad');
         break;
       case 'Notice':
         toast(T(v));
@@ -952,17 +974,27 @@
         }
         toast(v.length + T(' direct message(s) arrived while you were away'));
         break;
+      case 'EventInvitations': {
+        // Calendars live in the app. A web login must not consume invitations.
+        const key = i => `${i.channel}:${i.id}`;
+        const fresh = v.filter(i => !S.eventInvites.has(key(i)));
+        S.eventInvites = new Set(v.map(key));
+        if (fresh.length) toast(`${T('Event invitations')} (${v.length}) · ${T('Open in Voxa')}`);
+        break;
+      }
       case 'AccountPolicy':
         S.accountPolicy = v;
         break;
       case 'AccountState': {
         // Turning MFA on signs remembered devices out (they must sign in with it).
         if (S.account && !S.account.mfa && v.mfa) localStorage.removeItem(accountKey());
+        if (S.account?.signed_in && !v.signed_in) {
+          S.recoveryCodes = S.mfaSetup = null;
+          S.accountPrompted = false;
+          localStorage.removeItem(accountKey());
+        }
         S.account = v;
-        const tok = localStorage.getItem(accountKey());
-        // A remembered browser signs in by itself (once per connection).
-        if (!v.signed_in && v.username && !S.accountResumed && tok) { S.accountResumed = true; send({ ResumeAccount: tok }); }
-        else if (v.limited && !S.accountPrompted) { S.accountPrompted = true; accountDialog(); }
+        if (v.limited && !S.accountPrompted) { S.accountPrompted = true; accountDialog(); }
         if (v.signed_in) S.accountPrompted = true;
         // Signed in with an administrator's temporary password: choose a new one.
         if (v.signed_in && v.must_change && !S.accountDlg) accountDialog();
@@ -2135,7 +2167,7 @@
     const draw = () => {
       const a = S.account, pol = S.accountPolicy || { mode: 'Off' };
       if (!a) return;
-      const has = !!a.username;
+      const has = S.signingIn || !!a.username;
       let p = a.signed_in && a.must_change ? 'password' : page === 'main' && !a.signed_in && has ? 'signin' : page;
       const rows = [];
       if (a.limited && a.reason) rows.push(el('div', { class: 'note full', style: 'color:var(--warn,#e0b040)' }, '⚠ ' + a.reason + T(' Until then you only have Guest permissions here.')));
@@ -2225,7 +2257,8 @@
     };
     S.accountDlg = { redraw: draw, error: fail };
     draw();
-    dialog(T('🔐 Account & security'), body, [{ label: T('Close') }], { wide: true, onClose: () => { S.accountDlg = null; S.afterCreate = null; } });
+    const exit = S.signingIn ? { label: T('Cancel'), onClick: signOut } : { label: T('Close') };
+    dialog(T('🔐 Account & security'), body, [exit], { wide: true, noClose: S.signingIn, onClose: () => { clear(); S.accountDlg = null; S.afterCreate = null; } });
   }
 
   function groupSelect(kind, value) {
