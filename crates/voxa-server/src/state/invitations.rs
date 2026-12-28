@@ -71,23 +71,10 @@ impl Server {
             if until <= now {
                 return Err("This event is over".into());
             }
-            // A batch costs one token per recipient, in addition to the calendar edit.
-            let budget = &mut st.sessions.get_mut(&me).unwrap().invite_budget;
-            let available = (budget.0 + budget.1.elapsed().as_secs_f32()).min(MAX_EVENT_INVITEES as f32);
-            if available < count as f32 {
-                return Err("You are sending messages too fast. Please wait a moment.".into());
-            }
-            *budget = (available - count as f32, Instant::now());
+            Self::spend_invites(st, me, count)?;
             let mut unique = HashSet::new();
             for uid in invitees {
-                if uid.is_empty()
-                    || uid.len() > 64
-                    || uid == invite.from_uid
-                    || !unique.insert(uid.clone())
-                    || e.rsvps.iter().any(|r| r.uid == uid)
-                    || self.check_dm_uid(st.session(me)?, &uid).is_err()
-                    || db(self.store.get_client(&uid))?.is_none()
-                {
+                if !unique.insert(uid.clone()) || e.rsvps.iter().any(|r| r.uid == uid) || !self.can_invite(st.session(me)?, &uid)? {
                     continue;
                 }
                 let mut list = db(self.store.invitations(&uid))?;
@@ -111,6 +98,22 @@ impl Server {
             st.send(me, S2C::EventInvitesSent { sent: changes.len() as u32, skipped: (count - changes.len()) as u32 });
         }
         Ok(())
+    }
+
+    /// A batch costs one token per recipient, in addition to the event or poll it is for.
+    pub(super) fn spend_invites(st: &mut State, me: ClientId, count: usize) -> Res {
+        let budget = &mut st.sessions.get_mut(&me).ok_or("Client not found")?.invite_budget;
+        let available = (budget.0 + budget.1.elapsed().as_secs_f32()).min(MAX_EVENT_INVITEES as f32);
+        if available < count as f32 {
+            return Err("You are sending messages too fast. Please wait a moment.".into());
+        }
+        *budget = (available - count as f32, Instant::now());
+        Ok(())
+    }
+
+    /// Whether private invitations can pass between someone and this (other) identity.
+    pub(super) fn can_invite(&self, s: &Session, uid: &str) -> Res<bool> {
+        Ok(uid != s.info.uid && self.check_dm_uid(s, uid).is_ok() && db(self.store.get_client(uid))?.is_some())
     }
 
     /// Revalidate against the current calendar after an offline interval. This also
@@ -203,6 +206,7 @@ impl Server {
             st.send(id, S2C::EventInvitations(visible.clone()));
             st.sessions.get_mut(&id).unwrap().invitations.shown = visible;
         }
+        self.refresh_poll_invitations(st);
     }
 
     pub fn expire_invitations(&self) {
@@ -214,6 +218,7 @@ impl Server {
             let before = waiting.len();
             waiting.retain(|(i, end)| current(i, *end, now));
             changed |= before != waiting.len();
+            changed |= s.polls.expire(now);
         }
         if changed {
             self.refresh_invitations(&mut st);
@@ -244,8 +249,11 @@ impl Server {
     }
 
     pub(super) fn block_invitations(&self, st: &mut State, a: &str, b: &str) -> Res {
-        self.remove_invitations(st, a, |i| i.from_uid == b)?;
-        self.remove_invitations(st, b, |i| i.from_uid == a)
+        for (uid, from) in [(a, b), (b, a)] {
+            self.remove_invitations(st, uid, |i| i.from_uid == from)?;
+            self.remove_poll_invitations(st, uid, |i| i.from_uid == from)?;
+        }
+        Ok(())
     }
 
     fn remove_invitations(&self, st: &mut State, uid: &str, remove: impl Fn(&EventInvitation) -> bool) -> Res {
@@ -264,10 +272,10 @@ impl Server {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn login(srv: &Server, uid: &str, web: bool) -> (ClientId, mpsc::Receiver<Out>) {
+    pub fn login(srv: &Server, uid: &str, web: bool) -> (ClientId, mpsc::Receiver<Out>) {
         let (tx, rx) = mpsc::channel(128);
         let close = Arc::new(Notify::new());
         let hello = C2S::Hello {
@@ -298,7 +306,7 @@ mod tests {
         }
     }
 
-    fn fixture(test: impl FnOnce(&Server)) {
+    pub fn fixture(test: impl FnOnce(&Server)) {
         let dir = std::env::temp_dir().join(format!("voxa-invites-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("test.redb"), &[48; 32]).unwrap();

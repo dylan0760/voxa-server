@@ -166,7 +166,8 @@ input[type=range] { accent-color: var(--accent); }
 .msg .edit-hint { color: var(--dim); font-size: 11px; }
 
 /* ---------------------------------------------------------------- layout */
-.app { display: grid; grid-template-columns: 72px 300px 1fr 300px; height: 100%; }
+/* The row is as tall as the window: a long chat scrolls instead of pushing the message box out. */
+.app { display: grid; grid-template-columns: 72px 300px 1fr 300px; grid-template-rows: minmax(0, 1fr); height: 100%; }
 .app.no-right { grid-template-columns: 72px 300px 1fr; }
 .app.no-right .info { display: none; }
 
@@ -260,6 +261,30 @@ input[type=range] { accent-color: var(--accent); }
 .msg .actions { position: absolute; right: 8px; top: -10px; display: none; background: var(--window, var(--side)); border: 1px solid var(--control); border-radius: 6px; }
 .msg:hover .actions { display: flex; }
 .msg .actions .icon-btn { width: 28px; height: 26px; font-size: 13px; }
+/* Polls */
+.poll { max-width: 460px; margin: 4px 0; padding: 12px; background: var(--card); border: 1px solid var(--hover); border-radius: 8px; display: flex; flex-direction: column; gap: 3px; }
+.poll .question { color: var(--strong); font-size: 17px; font-weight: 600; overflow-wrap: anywhere; }
+.poll .answers { display: flex; flex-direction: column; gap: 4px; margin: 4px 0; }
+.poll .answer {
+  position: relative; overflow: hidden; display: flex; align-items: center; gap: 8px; width: 100%; min-height: 34px; padding: 6px 10px;
+  border: 1px solid var(--hover); border-radius: 6px; background: var(--field); color: var(--text); text-align: left; cursor: pointer;
+}
+.poll .answer:disabled { cursor: default; }
+.poll .answer:not(:disabled):hover, .poll .answer:focus-visible { border-color: var(--dim); outline: none; }
+.poll .answer.on { border-color: var(--accent); }
+.poll .answer.best .what { font-weight: 600; }
+.poll .share { position: absolute; inset: 0 auto 0 0; background: var(--accent); opacity: .25; }
+.poll .on .share { opacity: .5; }
+.poll .mark, .poll .what, .poll .count { position: relative; }
+.poll .mark { flex: none; width: 15px; height: 15px; border: 1.5px solid var(--dim); border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 9px; color: #fff; }
+.poll .multiple .mark { border-radius: 3px; }
+.poll .on .mark { background: var(--accent); border-color: var(--accent); }
+.poll .what { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.poll .count { flex: none; color: var(--dim); font-size: 12px; }
+.poll .btns { display: flex; flex-wrap: wrap; gap: 6px; }
+.poll .btns:empty { display: none; }
+.voted { color: var(--strong); font-weight: 600; margin: 12px 0 4px; overflow-wrap: anywhere; }
+.voter { display: flex; gap: 8px; align-items: center; padding: 2px 8px; }
 .event { color: var(--dim); font-size: 12px; padding: 2px 6px 2px 52px; }
 .event.good { color: var(--green); }
 .event.warn { color: var(--yellow); }

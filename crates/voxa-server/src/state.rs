@@ -19,6 +19,7 @@ use crate::config::Config;
 use crate::store::*;
 mod features;
 mod invitations;
+mod polls;
 mod sign_in;
 use sign_in::{Grant, PendingLogin};
 pub use features::TransferSlot;
@@ -96,6 +97,7 @@ pub struct Session {
     /// Channels whose calendar this client has open (it gets every change).
     pub calendar_subs: HashSet<ChannelId>,
     invitations: invitations::Inbox,
+    polls: polls::PollInbox,
     invite_budget: (f32, Instant),
     /// "View as" (1.30.0+): the server groups this person previews the server as.
     pub view_as: Option<Vec<GroupId>>,
@@ -362,7 +364,7 @@ const MAX_CAMERA_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
 /// The Voxa client released together with this server: the oldest one it accepts when
 /// `require_latest_client` is on (newer releases found on GitHub raise it).
-pub const MIN_CLIENT_VERSION: &str = "1.42.0";
+pub const MIN_CLIENT_VERSION: &str = "1.43.0";
 
 /// Offline direct messages: how many may wait per person, and for how many days.
 pub const MAX_OFFLINE_WAITING: usize = 100;
@@ -399,7 +401,9 @@ fn default_groups() -> Vec<GroupInfo> {
         | CHAT_EDIT_OWN
         | CALENDAR_VIEW
         | CALENDAR_RSVP
-        | CHANNEL_VIEW;
+        | CHANNEL_VIEW
+        | POLL_VOTE
+        | POLL_CREATE;
     // Join power mirrors TeamSpeak: Admin 75, Normal 10, Guest 0. A channel with
     // "needed join power" 10 is therefore members-only, 75 is admins-only.
     let g = |id, kind, name: &str, perms, talk_power, sort, show_name| GroupInfo {
@@ -440,7 +444,9 @@ fn default_groups() -> Vec<GroupInfo> {
                 | CHAT_DELETE
                 | CHAT_PIN
                 | CALENDAR_EVENTS
-                | CALENDAR_MANAGE,
+                | CALENDAR_MANAGE
+                | POLL_VOTE
+                | POLL_CREATE,
             50,
             10,
             true,
@@ -1470,6 +1476,9 @@ impl Server {
             match self.store.take_offline(&uid) {
                 Ok(mut msgs) if !msgs.is_empty() => {
                     msgs.retain(|m| !blocks.contains(&m.from_uid));
+                    if let Err(e) = self.store.keep_delivered_pictures(&uid, &msgs) {
+                        warn!("could not keep delivered pictures: {e:#}");
+                    }
                     info!("delivering {} offline message(s) to {uid}", msgs.len());
                     tx.send(Out::Msg(S2C::OfflineMessages(msgs)));
                 }
@@ -1554,6 +1563,7 @@ impl Server {
                 private_share: None,
                 calendar_subs: HashSet::new(),
                 invitations: Default::default(),
+                polls: Default::default(),
                 invite_budget: (MAX_EVENT_INVITEES as f32, Instant::now()),
                 view_as: None,
                 enrolled,
@@ -1588,6 +1598,7 @@ impl Server {
             }
         }
         self.restore_invitations(st, id);
+        self.restore_poll_invitations(st, id);
         // Everyone who can see the newcomer is told (invisible people stay unseen).
         let joined = st.sessions[&id].info.clone();
         let sub = &st.sessions[&id];
@@ -2178,6 +2189,12 @@ impl Server {
             }
             C2S::InviteToEvent { channel, id, invitees } => self.arrange(st, me, channel, invitations::Event::Existing(id), invitees),
             C2S::DismissEventInvite { channel, id } => self.dismiss_invitation(st, me, channel, id),
+            C2S::CreatePoll { channel, poll, invitees } => self.create_poll(st, me, channel, poll, invitees),
+            C2S::VotePoll { channel, id, options } => self.vote_poll(st, me, channel, id, options),
+            C2S::ClosePoll { channel, id } => self.close_poll(st, me, channel, id),
+            C2S::InviteToPoll { channel, id, invitees } => self.invite_to_poll(st, me, channel, id, invitees),
+            C2S::DismissPollInvite { channel, id } => self.dismiss_poll_invitation(st, me, channel, id),
+            C2S::GetPollVoters { channel, id } => self.poll_voters(st, me, channel, id),
             C2S::DeleteEvent { channel, id } => self.calendar_edit(st, me, channel, perm::CALENDAR_EVENTS, |cal, _, _| {
                 let before = cal.events.len();
                 cal.events.retain(|e| e.id != id);
@@ -2216,7 +2233,7 @@ impl Server {
             | C2S::ResetPassword { .. }
             | C2S::ResetAccount { .. }) => self.dispatch_accounts(st, me, msg),
             // Handled in their own task (net.rs); the web page sends them like this.
-            C2S::SearchGifs { .. } | C2S::SendGif { .. } | C2S::ServerGifs { .. } | C2S::RemoveServerGif(_) => Err("GIFs are not available here".into()),
+            C2S::SearchGifs { .. } | C2S::SendGif { .. } | C2S::SendGifTo { .. } | C2S::ServerGifs { .. } | C2S::RemoveServerGif(_) => Err("GIFs are not available here".into()),
             C2S::ClearChat(target) => {
                 let s = st.session(me)?;
                 let ch = match target {
@@ -2235,6 +2252,7 @@ impl Server {
                 };
                 let by = s.info.nickname.clone();
                 let n = db(self.store.clear_chat(ch))?;
+                self.polls_gone(st, |i| i.channel == ch);
                 let _ = self.store.clear_pins(ch);
                 let imgs = self.store.delete_images_where(|m| m.ch == Some(ch)).unwrap_or(0);
                 info!("{by} cleared the chat history of {target:?} ({n} messages, {imgs} images)");
@@ -3107,6 +3125,7 @@ impl Server {
             })
             .collect();
         let ids: Vec<MessageId> = messages.iter().map(|m: &ChatMessage| m.id).collect();
+        self.send_polls(st, me, ch, &ids)?;
         st.send(me, S2C::History { target, messages, complete });
         if st.session(me)?.client_at_least("1.20.0") {
             let edits = db(self.store.edits(ch, &ids))?;
@@ -3127,6 +3146,8 @@ impl Server {
         }
         db(self.store.delete_chat(ch, id))?;
         let _ = self.store.set_pin(ch, id, None);
+        let by = s.info.nickname.clone();
+        self.polls_gone(st, |i| (i.channel, i.id) == (ch, id));
         // An image message takes its image with it (only the image really posted with
         // this message, not one a typed tag merely points to).
         if let Some(img) = ImageRef::parse(&m.text) {
@@ -3136,7 +3157,7 @@ impl Server {
                 }
             }
         }
-        info!("{} deleted a chat message by {} in {target:?}", s.info.nickname, m.from_name);
+        info!("{by} deleted a chat message by {} in {target:?}", m.from_name);
         match target {
             TextTarget::Channel(c) => st.broadcast_channel(c, S2C::MessageDeleted { target, id }),
             _ => st.broadcast(S2C::MessageDeleted { target, id }),
@@ -3170,6 +3191,10 @@ impl Server {
         }
         if ImageRef::parse(&old.text).is_some() || ImageRef::parse(&text).is_some() {
             return Err("Images cannot be edited".into());
+        }
+        // People voted on what it says.
+        if db(self.store.poll(ch, id))?.is_some() {
+            return Err("Polls cannot be edited".into());
         }
         if old.text == text {
             return Ok(());
@@ -3344,6 +3369,7 @@ impl Server {
             }
         }
         pins.sort_by(|a, b| b.pinned_at.cmp(&a.pinned_at).then(b.message.id.cmp(&a.message.id)));
+        self.send_polls(st, me, ch, &pins.iter().map(|p| p.message.id).collect::<Vec<_>>())?;
         st.send(me, S2C::Pins { target, pins });
         Ok(())
     }
@@ -3780,7 +3806,7 @@ impl Server {
         }
         let cutoff = now_unix().saturating_sub(OFFLINE_DAYS * 86_400);
         if let Err(e) = self.store.purge_invitations_before(cutoff) {
-            warn!("event invitation cleanup failed: {e:#}");
+            warn!("invitation cleanup failed: {e:#}");
         }
         match self.store.purge_offline_before(cutoff) {
             Ok(n) if n > 0 => info!("removed {n} undelivered offline message(s) older than {OFFLINE_DAYS} days"),
@@ -3803,7 +3829,10 @@ impl Server {
         }
         let cutoff = now_unix().saturating_sub(days as u64 * 86_400);
         match self.store.purge_chat_before(cutoff) {
-            Ok(n) if n > 0 => info!("chat retention: removed {n} old messages"),
+            Ok(n) if n > 0 => {
+                info!("chat retention: removed {n} old messages");
+                self.polls_gone(&mut self.state.lock(), |i| matches!(self.store.poll(i.channel, i.id), Ok(None)));
+            }
             Err(e) => warn!("chat retention failed: {e:#}"),
             _ => {}
         }
@@ -3819,15 +3848,7 @@ impl Server {
     /// Posts an image to a chat (bulk connection, clients 1.5.0+). Same permissions as
     /// sending text there; the image is stored encrypted next to the message.
     pub fn post_image(&self, me: ClientId, target: TextTarget, name: &str, width: u32, height: u32, data: Vec<u8>) -> Res {
-        if data.is_empty() || data.len() > MAX_CHAT_IMAGE {
-            return Err(format!("Images can be at most {} MB", MAX_CHAT_IMAGE / (1024 * 1024)));
-        }
-        let ext = image_kind(&data).ok_or("Not a supported image (PNG, JPEG, GIF, WebP or BMP)")?;
-        let name: String = name.chars().filter(|c| !c.is_control()).collect();
-        let mut name = truncate(name.trim(), 100);
-        if name.is_empty() {
-            name = format!("image.{ext}");
-        }
+        let name = check_picture(name, &data)?;
         if target == TextTarget::Server {
             return Err(SERVER_TAB_READ_ONLY.into());
         }
@@ -4266,6 +4287,11 @@ fn named_channel(msg: &C2S) -> Option<ChannelId> {
         | C2S::InviteToEvent { channel, .. }
         | C2S::DeleteEvent { channel, .. }
         | C2S::AnswerEvent { channel, .. } => Some(*channel),
+        C2S::CreatePoll { channel, .. }
+        | C2S::VotePoll { channel, .. }
+        | C2S::ClosePoll { channel, .. }
+        | C2S::InviteToPoll { channel, .. }
+        | C2S::GetPollVoters { channel, .. } => Some(*channel),
         C2S::SaveServerEvent { meet: Some(channel), .. } => Some(*channel),
         _ => None,
     }
@@ -4346,19 +4372,20 @@ impl Server {
             if !spend(&mut s.gif_budget, GIF_BURST, GIF_RATE) {
                 return Err("You are searching GIFs too fast. Please wait a moment.".into());
             }
-            // Where it goes is checked again when it is posted; this spares a download.
-            if let C2S::SendGif { target, id } = &msg {
+            if let C2S::SendGif { id, .. } | C2S::SendGifTo { id, .. } = &msg {
                 // Library GIFs (`s…`) are everyone's; search results only their searcher's.
                 if !id.starts_with('s') && !s.gif_ids.contains(id) {
                     return Err("That GIF is no longer available: search again".into());
                 }
-                match target {
-                    TextTarget::Server => return Err(SERVER_TAB_READ_ONLY.into()),
-                    TextTarget::Channel(ch) if *ch != s.info.channel || *ch == NO_CHANNEL => {
-                        return Err("You can only post to the channel you are in".into());
-                    }
-                    _ => {}
+            }
+            // Where it goes is checked again when it is posted; this spares a download.
+            match &msg {
+                C2S::SendGif { target: TextTarget::Server, .. } => return Err(SERVER_TAB_READ_ONLY.into()),
+                C2S::SendGif { target: TextTarget::Channel(ch), .. } if *ch != s.info.channel || *ch == NO_CHANNEL => {
+                    return Err("You can only post to the channel you are in".into());
                 }
+                C2S::SendGifTo { uid, .. } => self.check_dm_uid(s, uid)?,
+                _ => {}
             }
         }
         let _slot = self.gif_jobs.acquire().await.map_err(|_| "Server is shutting down".to_string())?;
@@ -4400,6 +4427,12 @@ impl Server {
             C2S::SendGif { target, id } => tokio::task::spawn_blocking(move || {
                 let (data, name, w, h) = if id.starts_with('s') { srv.gif_library.full(&id)? } else { srv.gifs.full(&id)? };
                 srv.post_image(me, target, &name, w, h, data)
+            })
+            .await
+            .map_err(|e| e.to_string())?,
+            C2S::SendGifTo { uid, id } => tokio::task::spawn_blocking(move || {
+                let (data, name, w, h) = if id.starts_with('s') { srv.gif_library.full(&id)? } else { srv.gifs.full(&id)? };
+                srv.post_image_to(me, &uid, &name, w, h, &data)
             })
             .await
             .map_err(|e| e.to_string())?,
@@ -4835,6 +4868,17 @@ fn names_client(msg: &C2S) -> Option<ClientId> {
         C2S::SendText { target: TextTarget::Private(t), .. } => Some(*t),
         _ => None,
     }
+}
+
+/// Checks a picture posted to a chat; returns the name it is shown under.
+fn check_picture(name: &str, data: &[u8]) -> Res<String> {
+    if data.is_empty() || data.len() > MAX_CHAT_IMAGE {
+        return Err(format!("Images can be at most {} MB", MAX_CHAT_IMAGE / (1024 * 1024)));
+    }
+    let ext = image_kind(data).ok_or("Not a supported image (PNG, JPEG, GIF, WebP or BMP)")?;
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    let name = truncate(name.trim(), 100);
+    Ok(if name.is_empty() { format!("image.{ext}") } else { name })
 }
 
 /// A picture someone wants as their avatar: a small square-ish PNG or JPEG.

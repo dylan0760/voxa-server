@@ -55,6 +55,45 @@ pub mod join {
 }
 
 #[cfg(test)]
+mod perm_tests {
+    use super::*;
+
+    #[test]
+    fn every_permission_is_named_exactly_once() {
+        let mut seen = 0;
+        for (bit, name) in perm::NAMES {
+            assert!(bit.is_power_of_two() && seen & bit == 0, "{name}");
+            seen |= bit;
+        }
+        assert_eq!(seen, perm::ALL);
+    }
+
+    #[test]
+    fn a_poll_is_open_until_it_ends_or_is_closed() {
+        let mut p = PollInfo {
+            channel: 1,
+            id: 2,
+            question: "?".into(),
+            options: vec![("a".into(), 0), ("b".into(), 0)],
+            multiple: false,
+            anonymous: false,
+            created_uid: "u".into(),
+            created_by: "n".into(),
+            created: 10,
+            ends: None,
+            closed: false,
+            voters: 0,
+            mine: Vec::new(),
+        };
+        assert!(p.open_at(u64::MAX));
+        p.ends = Some(20);
+        assert!(p.open_at(19) && !p.open_at(20));
+        p.closed = true;
+        assert!(!p.open_at(19));
+    }
+}
+
+#[cfg(test)]
 mod join_tests {
     #[test]
     fn join_options_round_trip() {
@@ -129,8 +168,12 @@ pub mod perm {
     pub const CHANNEL_VIEW: u64 = 1 << 42;
     /// Add and remove GIFs in the server's GIF library (servers 1.28.0+).
     pub const GIF_MANAGE: u64 = 1 << 43;
+    /// Polls in a channel's chat (servers 1.33.0+): vote...
+    pub const POLL_VOTE: u64 = 1 << 44;
+    /// ...and start one.
+    pub const POLL_CREATE: u64 = 1 << 45;
 
-    pub const ALL: u64 = (1 << 44) - 1;
+    pub const ALL: u64 = (1 << 46) - 1;
 
     pub const NAMES: &[(u64, &str)] = &[
         (SERVER_EDIT, "Edit virtual server settings"),
@@ -164,6 +207,8 @@ pub mod perm {
         (CHAT_CLEAR, "Clear entire chat history"),
         (CHAT_PIN, "Pin messages"),
         (CHAT_EDIT_OWN, "Edit own chat messages"),
+        (POLL_VOTE, "Vote in polls"),
+        (POLL_CREATE, "Create polls"),
         (GROUP_MANAGE, "Create, edit and delete groups"),
         (GROUP_ASSIGN_SERVER, "Assign server groups"),
         (GROUP_ASSIGN_CHANNEL, "Assign channel groups"),
@@ -359,6 +404,77 @@ pub struct EventInvitation {
 
 pub const MAX_EVENT_INVITEES: usize = 32;
 pub const MAX_EVENT_INBOX: usize = 100;
+
+/// Limits of a poll (servers 1.33.0+): answers to choose from, how long the texts may be,
+/// how long it can run and how many people can vote.
+pub const MAX_POLL_OPTIONS: usize = 10;
+pub const MAX_POLL_QUESTION: usize = 300;
+pub const MAX_POLL_OPTION: usize = 100;
+pub const MIN_POLL_SECS: u64 = 60;
+pub const MAX_POLL_SECS: u64 = 31 * 86_400;
+pub const MAX_POLL_VOTERS: usize = 5_000;
+
+/// A poll about to be started.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct PollDraft {
+    pub question: String,
+    pub options: Vec<String>,
+    /// People can choose more than one answer.
+    pub multiple: bool,
+    /// Nobody can see who voted for what. Fixed when the poll starts.
+    pub anonymous: bool,
+    /// Voting ends by itself after this many seconds (None: when someone ends it).
+    pub secs: Option<u64>,
+}
+
+/// A poll in a channel's chat, as one person sees it. It belongs to the chat message that
+/// announces it: same channel, same id, and it goes when that message goes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PollInfo {
+    pub channel: ChannelId,
+    pub id: MessageId,
+    pub question: String,
+    /// The answers, each with how many people chose it.
+    pub options: Vec<(String, u32)>,
+    pub multiple: bool,
+    pub anonymous: bool,
+    pub created_uid: String,
+    pub created_by: String,
+    pub created: u64,
+    /// Unix time (UTC seconds) when voting ends by itself.
+    pub ends: Option<u64>,
+    /// Someone ended the voting.
+    pub closed: bool,
+    /// How many people voted.
+    pub voters: u32,
+    /// Your own vote: positions in `options`.
+    pub mine: Vec<u8>,
+}
+
+impl PollInfo {
+    pub fn open_at(&self, now: u64) -> bool {
+        !self.closed && self.ends.is_none_or(|t| t > now)
+    }
+}
+
+/// Who voted for what in a poll that is not anonymous (only sent when asked for).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PollVoter {
+    pub uid: String,
+    pub name: String,
+    pub options: Vec<u8>,
+}
+
+/// Lets someone see and vote in one poll without joining its channel. It gives access to
+/// nothing else there, and nothing at all while the channel is hidden from them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PollInvitation {
+    pub channel: ChannelId,
+    pub id: MessageId,
+    pub from_uid: String,
+    pub from_name: String,
+    pub sent_at: u64,
+}
 
 /// The server calendar (servers 1.23.0+): a calendar everyone on the server can see
 /// whatever channel they are in (with "See the channel calendar" in their server groups).

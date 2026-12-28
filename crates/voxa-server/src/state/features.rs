@@ -260,6 +260,19 @@ impl Server {
         if voxa_proto::direct::clip(data).is_none() {
             return Err("Invalid or oversized video message".into());
         }
+        self.leave_attachment(me, uid, data, CLIP_NAME.into(), true, |id| format!("🎥 Video message\n[voxa-clip:{id}]"))
+    }
+
+    /// Posts a picture or GIF to one person, who may be offline (1.33.0+).
+    pub fn post_image_to(&self, me: ClientId, uid: &str, name: &str, width: u32, height: u32, data: &[u8]) -> Res {
+        let name = check_picture(name, data)?;
+        let (width, height) = (width.min(100_000), height.min(100_000));
+        self.leave_attachment(me, uid, data, name.clone(), false, |id| ImageRef { id, width, height, name }.to_text())
+    }
+
+    /// Gives one person an attachment in a private message, or keeps both until they are
+    /// back. What waits counts towards one limit and expires; so does what `expires`.
+    fn leave_attachment(&self, me: ClientId, uid: &str, data: &[u8], name: String, expires: bool, text: impl FnOnce(u64) -> String) -> Res {
         let mut st = self.state.lock();
         st.spend_chat(me)?;
         let s = st.session(me)?;
@@ -275,8 +288,8 @@ impl Server {
         }
         let image = db(self.store.new_image_id())?;
         let ts = now_unix();
-        let meta = ImageMeta { ch: None, msg: 0, uids: vec![s.info.uid.clone(), uid.to_owned()], ts, name: "video.vxc".into() };
-        let text = format!("🎥 Video message\n[voxa-clip:{image}]");
+        let meta = ImageMeta { ch: None, msg: 0, uids: vec![s.info.uid.clone(), uid.to_owned()], ts, name };
+        let text = text(image);
         let m = ChatMessage {
             id: 0,
             target: TextTarget::Private(me),
@@ -288,9 +301,13 @@ impl Server {
         };
         if recipients.is_empty() {
             let note = OfflineMessage { from_uid: m.from_uid.clone(), from_name: m.from_name.clone(), ts, text: text.clone() };
-            db(self.store.put_clip(image, &meta, data, Some((uid, &note))))?;
+            db(self.store.put_clip(image, &meta, data, Some((uid, &note))))??;
         } else {
-            db(self.store.put_clip(image, &meta, data, None))?;
+            if expires {
+                db(self.store.put_clip(image, &meta, data, None))??;
+            } else {
+                db(self.store.put_image(image, &meta, data))?;
+            }
             for recipient in recipients {
                 st.send(recipient.info.id, S2C::Text(m.clone()));
             }
@@ -308,7 +325,87 @@ impl Server {
 
 #[cfg(test)]
 mod tests {
+    use super::super::invitations::tests::{fixture, login};
     use super::*;
+
+    fn jpeg() -> Vec<u8> {
+        let mut jpeg = Vec::new();
+        let img = image::RgbImage::from_pixel(2, 2, image::Rgb([128, 10, 20]));
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&img).unwrap();
+        jpeg
+    }
+
+    /// A video message of one frame.
+    fn clip(jpeg: &[u8]) -> Vec<u8> {
+        let mut clip = b"VXC1".to_vec();
+        for n in [1u32, 0, jpeg.len() as u32] {
+            clip.extend_from_slice(&n.to_le_bytes());
+        }
+        clip.extend_from_slice(jpeg);
+        clip
+    }
+
+    fn got(rx: &mut mpsc::Receiver<Out>) -> Vec<S2C> {
+        std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|o| if let Out::Msg(m) = o { Some(m) } else { None }).collect()
+    }
+
+    #[test]
+    fn pictures_wait_for_someone_offline_and_then_stay() {
+        fixture(|srv| {
+            let (alice, mut a) = login(srv, "Alice", false);
+            let (bob, _b) = login(srv, "Bob", false);
+            let (chris, _c) = login(srv, "Chris", false);
+            srv.remove_session(bob, LeaveReason::TimedOut);
+            let (picture, clip) = (jpeg(), clip(&jpeg()));
+            let post = |uid: &str| srv.post_image_to(alice, uid, "cat.jpg", 2, 2, &picture);
+            let waiting = || srv.store.preference::<u64>("video_bytes").unwrap();
+            let left = |a: &mut mpsc::Receiver<Out>| match got(a).as_slice() {
+                [S2C::OfflineVideoSent { uid, text, ts }, S2C::OfflineQueued { to_uid, ts: queued }] if (uid, ts) == (to_uid, queued) => text.clone(),
+                other => panic!("{other:?}"),
+            };
+            got(&mut a);
+            post("Bob").unwrap();
+            let sent = ImageRef::parse(&left(&mut a)).unwrap();
+            assert_eq!((sent.name.as_str(), sent.width, sent.height), ("cat.jpg", 2, 2));
+            assert_eq!(srv.chat_image(alice, sent.id).unwrap(), picture);
+            assert!(srv.chat_image(chris, sent.id).is_err());
+            // A video message, and a typed text posing as a picture to keep it for good.
+            srv.video_message(alice, "Bob", &clip).unwrap();
+            let video = voxa_proto::direct::clip_id(&left(&mut a)).unwrap();
+            let posing = ImageRef { id: video, width: 1, height: 1, name: "cat.jpg".into() }.to_text();
+            srv.handle(alice, C2S::SendOffline { to_uid: "Bob".into(), text: posing });
+            let both = waiting();
+            assert!(both > 0);
+
+            let (bob, mut b) = login(srv, "Bob", false);
+            assert!(got(&mut b).iter().any(|m| matches!(m, S2C::OfflineMessages(notes) if notes.len() == 3)));
+            assert!(waiting() > 0 && waiting() < both);
+            srv.store.expire_clips(now_unix() + 1).unwrap();
+            assert_eq!(waiting(), 0);
+            assert_eq!(srv.chat_image(bob, sent.id).unwrap(), picture);
+            assert!(srv.chat_image(bob, video).is_err());
+
+            // Someone invisible gets it at once, and the sender cannot tell.
+            srv.handle(bob, C2S::SwitchChannel { channel: NO_CHANNEL, password: None });
+            srv.handle(bob, C2S::SetPresence(Presence::Invisible));
+            got(&mut a);
+            got(&mut b);
+            post("Bob").unwrap();
+            let hidden = left(&mut a);
+            assert!(matches!(got(&mut b).as_slice(), [S2C::Text(m)] if m.text == hidden && m.from_uid == "Alice"));
+            assert_eq!(waiting(), 0);
+            srv.handle(bob, C2S::SetPresence(Presence::Online));
+            got(&mut a);
+            post("Bob").unwrap();
+            assert!(matches!(got(&mut a).as_slice(), [S2C::Text(m)] if m.target == TextTarget::Private(bob)));
+
+            assert!(post("Alice").is_err() && post("Nobody").is_err());
+            assert!(srv.post_image_to(alice, "Bob", "cat.jpg", 2, 2, b"no picture").is_err());
+            srv.handle(bob, C2S::BlockDm { uid: "Alice".into(), block: true });
+            assert!(post("Bob").is_err());
+        });
+    }
+
     // Exercise the normal server handlers without a camera, microphone, renderer or browser.
     #[test]
     fn personal_limits_consent_and_dm_blocks_follow_the_authenticated_identity() {
@@ -379,20 +476,14 @@ mod tests {
             while let Ok(Out::Msg(m)) = c.try_recv() {
                 assert!(!matches!(m, S2C::MediaOffer { .. }));
             }
-            let mut jpeg = Vec::new();
-            let img = image::RgbImage::from_pixel(2, 2, image::Rgb([128, 10, 20]));
-            image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&img).unwrap();
+            let jpeg = jpeg();
             assert!(srv.direct_frame(alice, bob, 41, jpeg.clone()).is_err());
             srv.handle(bob, C2S::AnswerMedia { from: alice, stream: 41, accept: true });
             srv.direct_frame(alice, bob, 41, jpeg.clone()).unwrap();
             assert!(matches!(bob_frames.try_recv(), Ok(BulkS2C::DirectFrame { from, stream: 41, jpeg: ref sent }) if from == alice && *sent == jpeg));
             assert!(chris_frames.try_recv().is_err());
             assert_eq!(srv.state.lock().session(alice).unwrap().info.channel, initial_channel);
-            let mut clip = b"VXC1".to_vec();
-            for n in [1u32, 0, jpeg.len() as u32] {
-                clip.extend_from_slice(&n.to_le_bytes());
-            }
-            clip.extend_from_slice(&jpeg);
+            let clip = clip(&jpeg);
             assert!(voxa_proto::direct::clip(&clip[..clip.len()-1]).is_none());
             for (field, value) in [(4, 0u32), (4, 121), (8, 1), (8, 12002), (12, u32::MAX)] {
                 let mut invalid = clip.clone();

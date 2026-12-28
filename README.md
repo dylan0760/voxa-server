@@ -173,6 +173,8 @@ Obsidian) and the two-tone ones where one colour blends into another.
   * read the Server tab (server events with *See server events*, otherwise the welcome
     message) and read and write channel chat (with history, pins and images), edit your
     own messages, and send direct messages, including to people who are offline;
+  * vote in polls, see who voted and end polls (1.33.0). Starting one and inviting people
+    is done in the Voxa app;
   * see everyone's avatars, and remove an offensive avatar picture;
   * ban by unique ID, IP address and / or hardware;
   * **server statistics** for administrators: traffic since the server started (voice,
@@ -234,6 +236,10 @@ The sign-in step for an identity with an enabled account needs **Voxa 1.42+** ev
 in compatibility mode. Update the apps before rolling out Server 1.32.
 
 ## Features
+* **Server 1.33.0 / client 1.43.0:** [polls](#polls) in the chat of a channel, which
+  people outside it can be invited to; and pictures and GIFs in private messages for
+  people who are offline. Voxa now collects unread messages and invitations in an Inbox
+  at the bottom left instead of opening windows.
 * **Server 1.32.0 / client 1.42.0:** [event invitations](#event-invitations) for both
   calendars, protection against duplicate logins and an account sign-in step on new
   devices. The server and Server Manager also use `serde_json` 1.0.157, addressing
@@ -271,6 +277,8 @@ in compatibility mode. Update the apps before rolling out Server 1.32.
   per recipient and checked for online/offline DMs and private attachments.
   Video notes have participant-only access, encrypted storage, a 15-second /
   8 MiB limit, up to 30 days’ retention and a 1 GiB server-wide storage budget.
+  Pictures and GIFs that wait for someone offline share that budget, and one person can
+  use at most half of it (1.33.0).
 * **Playing status:** clients opt in and publish only the game name. The server
   sends it to people who can already see that client, including people who connect
   later. It is not stored in chat. Web admin sessions cannot set a game.
@@ -400,6 +408,9 @@ in compatibility mode. Update the apps before rolling out Server 1.32.
   * The server keeps the message encrypted, delivers it when the person comes online,
     and then deletes it.
   * Undelivered messages are removed after 30 days; at most 100 wait per person.
+  * **Pictures and GIFs** can wait too (1.33.0, Voxa 1.43.0), encrypted and for at most 30
+    days (less if the chat retention is shorter). Once delivered they are kept like any
+    other picture in a private chat.
   * Direct messages themselves are never stored on the server: Voxa keeps them
     encrypted on each user's PC.
 * **Images in chat:**
@@ -562,11 +573,44 @@ in compatibility mode. Update the apps before rolling out Server 1.32.
 * Pick up to **32** known identities per batch. Sending is rate limited. The server
   keeps up to **100** pending invitations per person for at most **30 days**. These
   are encrypted, included in backups and separate from the calendar's public RSVPs.
-* The app shows an invitation message immediately or on the next authenticated
-  connection. It loads the event's current details through the normal calendar
-  permissions. An invitation never reveals a hidden channel, unlocks a private
+* The app shows an invitation (in its Inbox from Voxa 1.43.0) immediately or on the next
+  authenticated connection. It loads the event's current details through the normal
+  calendar permissions. An invitation never reveals a hidden channel, unlocks a private
   calendar, adds a participant or bypasses the attendance cap. Deleted and ended
   events are skipped. Opening or dismissing an invitation clears it.
+
+### Polls
+Since 1.33.0, in the Windows and Android app (Voxa 1.43.0+); the web admin page can vote.
+* **In a channel's chat:** a question (up to 300 characters) with 2 to 10 answers (up to
+  100 each), one or several choices per person, and a time it ends by itself (at most 31
+  days) or none. People in the channel who may read its chat see the results change live.
+  Apps that don't know polls show the question and answers as text.
+* **Permissions**, checked in the channel, so channel groups count:
+  * *Vote in polls*: Normal and Channel Admin by default;
+  * *Create polls*: Normal and Channel Admin by default.
+
+  Server Admins have both. Existing servers get them when they update: Channel Admin, and
+  every server group that may answer calendar invitations. Guests see polls but can't vote.
+* **Ending and deleting:** the person who started a poll or anyone with *Delete anyone's
+  chat messages* can end it early. A poll belongs to its chat message and goes with it:
+  when the message is deleted, the chat is cleared, the channel is deleted or the chat
+  retention time is over. Polls can't be edited or reopened.
+* **Invitations:** the person who started a poll can invite up to **32** people at a time,
+  online or offline, with *Send private messages*. DM blocks apply, and inviting is rate
+  limited. The server keeps up to **100** pending poll invitations per person for at most
+  **30 days**, encrypted and in backups.
+  * An invitation opens this one poll and nothing else: not the chat, its history or
+    another poll. It doesn't put anyone into the channel.
+  * It only works while the person may see the channel and has *Vote in polls* there.
+* **Who voted:**
+  * Unless a poll is anonymous, everyone who can see it can look up who voted for what.
+    Voxa says so on the poll before people vote.
+  * Nobody can look that up for an **anonymous** poll, administrators included. No names
+    are stored with its votes, but the server has to remember which identity chose what
+    (encrypted), so that nobody votes twice and votes can be changed. Voters trust
+    whoever runs the server with that.
+  * Each **identity** has one vote, and anyone can make more identities. If a result has
+    to be reliable, give *Vote in polls* only to groups you hand out yourself.
 
 ## Security
 * **Connections:** Noise `XX_25519_ChaChaPoly_BLAKE2s` with mutual authentication,
@@ -683,6 +727,13 @@ in compatibility mode. Update the apps before rolling out Server 1.32.
   pass itself off as (or hide among) web sessions.
 * **Video and calendars:** see [Features](#features); every limit and permission is
   checked by the server, not just by Voxa.
+* **Polls and waiting pictures** (1.33.0):
+  * Who may see a poll is worked out again for every request. For everyone else it does not
+    exist: the answer is the same as for a poll that was never there.
+  * Polls, votes, invitations and waiting pictures are encrypted in the database, each
+    bound to its place, so they can't be swapped around.
+  * Votes and new polls count towards the chat rate limit. Someone who invites people only
+    learns how many were skipped, not who or why.
 
 ## Data & configuration
 Everything lives in `%ProgramData%\Voxa Server`: `server.toml`, `voxa.db`,
@@ -744,7 +795,7 @@ Tests:
   page's address pin; needs the web page on, and a third argument with its address,
   e.g. `127.0.0.1:9980`).
 * The client repository has more: `security_test`, `feature_test`, `spacer_test`,
-  `game_presence_test` and others. Build those from the client repository: they report the client's version,
+  `game_presence_test`, `poll_test` and others. Build those from the client repository: they report the client's version,
   which the server's version check expects.
 * Start each test with a **fresh data folder**: the tests claim the one-time admin
   privilege key, and names stay reserved between runs. `feature_test` also needs

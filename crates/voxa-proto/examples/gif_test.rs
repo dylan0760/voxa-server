@@ -1,7 +1,7 @@
 //! GIF search through the server (servers 1.27.0+), against a fake GIF service this test
 //! runs on 127.0.0.1:9979 (the server's `gif_api_base`): the server announces the service,
-//! searches for its people (caching answers), only posts GIFs it handed out itself, and
-//! limits how fast people search.
+//! searches for its people (caching answers), only posts GIFs it handed out itself, limits
+//! how fast people search, and keeps a GIF for someone who is offline (servers 1.33.0+).
 //! `cargo run -p voxa-proto --example gif_test -- 127.0.0.1:9988 <server data dir>`
 //! The server needs `gif_api_key = "test-key"` and `gif_api_base = "http://127.0.0.1:9979"`.
 
@@ -27,7 +27,10 @@ struct User {
 }
 
 async fn login(addr: &str, nick: &str) -> User {
-    let kp = KeyPair::generate();
+    login_as(addr, &KeyPair::generate(), nick).await
+}
+
+async fn login_as(addr: &str, kp: &KeyPair, nick: &str) -> User {
     let s = TcpStream::connect(addr).await.unwrap();
     let (r, w) = s.into_split();
     let sec = transport::connect(r, w, &kp.private).await.unwrap();
@@ -143,7 +146,8 @@ async fn main() {
 
     u.w.send(&C2S::SendGif { target: TextTarget::Channel(u.channel), id: "g99999".into() }).await.unwrap();
     println!("4. posting a GIF the server never handed out: \"{}\"", error(&mut u).await);
-    let mut other = login(&addr, "Someone else").await;
+    let other_key = KeyPair::generate();
+    let mut other = login_as(&addr, &other_key, "Someone else").await;
     other.w.send(&C2S::SendGif { target: TextTarget::Channel(other.channel), id: items[0].id.clone() }).await.unwrap();
     println!("4. posting a GIF from someone else's search: \"{}\"", error(&mut other).await);
     u.w.send(&C2S::SendGif { target: TextTarget::Channel(u.channel), id: items[1].id.clone() }).await.unwrap();
@@ -192,6 +196,22 @@ async fn main() {
     let posted = wait(&mut lib, 20, |m| if let S2C::Text(t) = m { ImageRef::parse(&t.text) } else { None }).await.expect("the library GIF was not posted");
     assert_eq!(posted.name, "happy dance.gif");
     println!("7. searching \"dance reactions\" found \"{}\", posted as {}", hits[0].title, posted.name);
+    let uid = voxa_proto::identity::uid_from_public(&other_key.public);
+    other.w.send(&C2S::Disconnect("bye".into())).await.unwrap();
+    drop(other);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    lib.w.send(&C2S::SendGifTo { uid: uid.clone(), id: hits[0].id.clone() }).await.unwrap();
+    let mine = wait(&mut lib, 20, |m| match m {
+        S2C::OfflineVideoSent { uid: to, text, .. } if to == uid => ImageRef::parse(&text),
+        S2C::Error(e) => panic!("{e}"),
+        _ => None,
+    })
+    .await
+    .expect("the GIF was not left for them");
+    let back = login_as(&addr, &other_key, "Someone else").await;
+    let left = back.welcome.iter().find_map(|m| if let S2C::OfflineMessages(v) = m { ImageRef::parse(&v[0].text) } else { None }).expect("no GIF on login");
+    assert_eq!((left.name.as_str(), &left), ("happy dance.gif", &mine));
+    println!("7. sent to someone offline, who found it on their next login");
     lib.w.send(&C2S::RemoveServerGif(hits[0].id.clone())).await.unwrap();
     println!("8. removing a GIF without \"Manage server GIFs\": \"{}\"", error(&mut lib).await);
     assert!(dir.join("gifs/Reactions/happy_dance.gif").exists());

@@ -607,6 +607,9 @@ async fn send(server: &Server, web: &Web, s: &mut TcpStream, req: &Request) -> s
             | C2S::SaveEventWithInvites { .. }
             | C2S::InviteToEvent { .. }
             | C2S::DismissEventInvite { .. }
+            | C2S::CreatePoll { .. }
+            | C2S::InviteToPoll { .. }
+            | C2S::DismissPollInvite { .. }
     ) {
         return json(s, "400 Bad Request", &[], &serde_json::json!({ "error": "Not available on the web page" })).await;
     }

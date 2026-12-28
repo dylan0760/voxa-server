@@ -47,6 +47,11 @@ const GROUP_QUEUE: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("g
 const CALENDARS: TableDefinition<u64, &[u8]> = TableDefinition::new("calendars");
 /// Encrypted event references per recipient, separate from shared calendar records.
 const INVITATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("event_invitations");
+/// Polls (1.33.0+): (channel, the message that announces it) -> sealed PollRec.
+const POLLS: TableDefinition<(u64, u64), &[u8]> = TableDefinition::new("polls");
+/// Encrypted poll invitations per recipient. They decide who may use a poll from outside
+/// its channel, so they are kept apart from the poll everyone in the channel reads.
+const POLL_INVITATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("poll_invitations");
 /// Accounts (1.25.0+): identity uid -> sealed AccountRec.
 const ACCOUNTS: TableDefinition<&str, &[u8]> = TableDefinition::new("accounts");
 /// Lower-case username -> identity uid (usernames are unique on a server).
@@ -129,6 +134,23 @@ pub struct ChannelCalendar {
     pub calendars: Vec<voxa_proto::CalendarInfo>,
     pub events: Vec<voxa_proto::CalendarEvent>,
     pub next_id: u64,
+}
+
+/// A poll and everyone's votes.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PollRec {
+    pub question: String,
+    pub options: Vec<String>,
+    pub multiple: bool,
+    pub anonymous: bool,
+    pub created_uid: String,
+    pub created_by: String,
+    pub created: u64,
+    pub ends: Option<u64>,
+    pub closed: bool,
+    /// One entry per person. The identity is needed for anonymous polls too (one vote
+    /// each, and people can change it); their names are not stored then.
+    pub votes: Vec<PollVoter>,
 }
 
 /// A group chat: who is in it.
@@ -225,6 +247,14 @@ pub struct PinMeta {
     pub at: u64,
 }
 
+/// The name video messages are stored under (they always expire; pictures do not).
+pub const CLIP_NAME: &str = "video.vxc";
+
+/// Room for video messages and for pictures that wait for someone, in bytes: in all, and
+/// for what one person sends, so that nobody uses it up for everyone else.
+const CLIP_ROOM: u64 = 1024 * 1024 * 1024;
+const CLIP_ROOM_EACH: u64 = CLIP_ROOM / 2;
+
 /// Where a chat image was posted and who may see it.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ImageMeta {
@@ -297,6 +327,8 @@ impl Store {
             w.open_table(GROUP_QUEUE)?;
             w.open_table(CALENDARS)?;
             w.open_table(INVITATIONS)?;
+            w.open_table(POLLS)?;
+            w.open_table(POLL_INVITATIONS)?;
             w.open_table(ACCOUNTS)?;
             w.open_table(USERNAMES)?;
             w.commit()?;
@@ -338,6 +370,8 @@ impl Store {
             GROUP_QUEUE.name(),
             CALENDARS.name(),
             INVITATIONS.name(),
+            POLLS.name(),
+            POLL_INVITATIONS.name(),
             ACCOUNTS.name(),
             USERNAMES.name(),
         ];
@@ -360,7 +394,7 @@ impl Store {
                 }
             })*};
         }
-        copy!(META, CHANNELS, GROUPS, CLIENTS, CHANNEL_GROUPS, BANS, PRIVKEYS, CHAT, CLIENT_PERMS, IMAGE_META, IMAGE_DATA, CLIPS, PINS, OFFLINE, EDITS, AVATARS, WEB_PREFS, HW_BANS, GROUP_CHATS, GROUP_QUEUE, CALENDARS, INVITATIONS, ACCOUNTS, USERNAMES);
+        copy!(META, CHANNELS, GROUPS, CLIENTS, CHANNEL_GROUPS, BANS, PRIVKEYS, CHAT, CLIENT_PERMS, IMAGE_META, IMAGE_DATA, CLIPS, PINS, OFFLINE, EDITS, AVATARS, WEB_PREFS, HW_BANS, GROUP_CHATS, GROUP_QUEUE, CALENDARS, INVITATIONS, POLLS, POLL_INVITATIONS, ACCOUNTS, USERNAMES);
         w.commit()?;
         Ok(())
     }
@@ -368,9 +402,10 @@ impl Store {
     /// Upgrades records written by older versions. Schema 1 (Voxa 1.0/1.1) had no
     /// join power on groups/channels and no "join channels" permission; schema 2
     /// (before 1.8.0) had no "pin messages" permission; schema 3 (before 1.15.0) had no
-    /// "edit own chat messages" permission; schema 4 (before 1.21.0) had no calendar.
+    /// "edit own chat messages" permission; schema 4 (before 1.21.0) had no calendar;
+    /// schema 7 (before 1.33.0) had no polls.
     fn migrate(&self) -> R<()> {
-        const SCHEMA: u64 = 7;
+        const SCHEMA: u64 = 8;
         let current = {
             let r = self.db.begin_read()?;
             let t = r.open_table(META)?;
@@ -545,6 +580,25 @@ impl Store {
             w.commit()?;
             tracing::info!("database migrated to schema {SCHEMA}");
         }
+        // Last: it looks at a permission an earlier step may just have added.
+        if current < 8 {
+            // 1.33.0: polls, for the groups that answer calendar invitations (Normal, and
+            // groups made like it) and for Channel Admins. Tying it to a permission the
+            // default group shares keeps ordinary members from counting as staff, who may
+            // have to sign in.
+            for mut g in self.load_groups()? {
+                let member = g.kind == GroupKind::Server && g.perms & perm::CALENDAR_RSVP != 0;
+                let channel_admin = g.id == 4 && g.builtin && g.kind == GroupKind::Channel;
+                if member || channel_admin {
+                    g.perms |= perm::POLL_VOTE | perm::POLL_CREATE;
+                    self.save_group(&g)?;
+                }
+            }
+            let w = self.db.begin_write()?;
+            w.open_table(META)?.insert("schema", SCHEMA.to_le_bytes().as_slice())?;
+            w.commit()?;
+            tracing::info!("database migrated to schema {SCHEMA}");
+        }
         Ok(())
     }
 
@@ -659,6 +713,7 @@ impl Store {
             for k in keys {
                 chat.remove(k)?;
             }
+            w.open_table(POLLS)?.retain_in((id, 0)..=(id, u64::MAX), |_, _| false)?;
             w.open_table(CALENDARS)?.remove(id)?;
         }
         w.commit()?;
@@ -723,6 +778,7 @@ impl Store {
             w.open_table(CLIENT_PERMS)?.remove(uid)?;
             w.open_table(WEB_PREFS)?.remove(uid)?;
             w.open_table(INVITATIONS)?.remove(uid)?;
+            w.open_table(POLL_INVITATIONS)?.remove(uid)?;
             w.open_table(META)?.remove(format!("dm-blocks:{uid}").as_str())?;
             let mut cg = w.open_table(CHANNEL_GROUPS)?;
             let keys: Vec<u64> = cg.range((uid, 0)..=(uid, u64::MAX))?.filter_map(|r| r.ok()).map(|(k, _)| k.value().1).collect();
@@ -1184,28 +1240,109 @@ impl Store {
         Ok(())
     }
 
+    /// Drops event and poll invitations sent before `cutoff` (unix time).
     pub fn purge_invitations_before(&self, cutoff: u64) -> R<()> {
+        self.purge_inboxes(INVITATIONS, Self::invitation_aad, |i: &EventInvitation| i.sent_at >= cutoff)?;
+        self.purge_inboxes(POLL_INVITATIONS, Self::poll_invitation_aad, |i: &PollInvitation| i.sent_at >= cutoff)
+    }
+
+    fn purge_inboxes<T: Serialize + DeserializeOwned>(&self, table: TableDefinition<&str, &[u8]>, aad: fn(&str) -> Vec<u8>, keep: impl Fn(&T) -> bool) -> R<()> {
         let w = self.db.begin_write()?;
         {
-            let mut t = w.open_table(INVITATIONS)?;
-            let keys: Vec<_> = t.iter()?.map(|row| row.map(|(key, _)| key.value().to_owned())).collect::<Result<_, _>>()?;
-            for uid in keys {
-                let uid = uid.as_str();
-                let mut list = match t.get(uid)? {
-                    Some(value) => self.read_inbox(uid, value.value())?,
-                    None => continue,
-                };
+            let mut t = w.open_table(table)?;
+            let uids: Vec<String> = t.iter()?.map(|row| row.map(|(key, _)| key.value().to_owned())).collect::<Result<_, _>>()?;
+            for uid in &uids {
+                let aad = aad(uid);
+                // An inbox nobody can read is no use to anyone, and must not stop the clean-up.
+                let mut list: Vec<T> = t.get(uid.as_str())?.and_then(|v| self.unseal_raw(&aad, v.value())).and_then(|p| dec(&p)).unwrap_or_default();
                 let len = list.len();
-                list.retain(|i| i.sent_at >= cutoff);
+                list.retain(&keep);
                 if list.is_empty() {
-                    t.remove(uid)?;
+                    t.remove(uid.as_str())?;
                 } else if list.len() != len {
-                    let blob = self.seal_raw(&Self::invitation_aad(uid), &enc(&list));
-                    t.insert(uid, blob.as_slice())?;
+                    t.insert(uid.as_str(), self.seal_raw(&aad, &enc(&list)).as_slice())?;
                 }
             }
         }
         w.commit()?;
+        Ok(())
+    }
+
+    // ---------- polls (encrypted at rest) ----------
+
+    fn poll_aad(ch: u64, id: u64) -> Vec<u8> {
+        [b"voxa-poll".as_slice(), &ch.to_be_bytes(), &id.to_be_bytes()].concat()
+    }
+
+    fn poll_invitation_aad(uid: &str) -> Vec<u8> {
+        [b"voxa-poll-invitations".as_slice(), uid.as_bytes()].concat()
+    }
+
+    pub fn new_message_id(&self) -> R<MessageId> {
+        self.next_id("next_message")
+    }
+
+    pub fn poll(&self, ch: ChannelId, id: MessageId) -> R<Option<PollRec>> {
+        Ok(self.polls(ch, &[id])?.pop().map(|(_, p)| p))
+    }
+
+    /// The polls among these messages of a chat.
+    pub fn polls(&self, ch: ChannelId, ids: &[MessageId]) -> R<Vec<(MessageId, PollRec)>> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(POLLS)?;
+        let mut out = Vec::new();
+        for &id in ids {
+            if let Some(p) = t.get((ch, id))?.and_then(|v| self.unseal_raw(&Self::poll_aad(ch, id), v.value())).and_then(|p| dec(&p)) {
+                out.push((id, p));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Saves a poll: with the message that announces it when it is new, and with the
+    /// inboxes of the people invited to it. An invitation can never outlive a failed save.
+    pub fn save_poll(&self, ch: ChannelId, id: MessageId, poll: &PollRec, new: Option<&StoredMessage>, inboxes: &[(String, Vec<PollInvitation>)]) -> R<()> {
+        let blob = self.seal_raw(&Self::poll_aad(ch, id), &enc(poll));
+        let w = self.db.begin_write()?;
+        {
+            let mut polls = w.open_table(POLLS)?;
+            match new {
+                Some(m) => {
+                    w.open_table(CHAT)?.insert((ch, id), self.seal(ch, id, m).as_slice())?;
+                }
+                // Deleted meanwhile (chat retention): a late vote must not bring it back.
+                None => anyhow::ensure!(polls.get((ch, id))?.is_some(), "the poll was deleted"),
+            }
+            polls.insert((ch, id), blob.as_slice())?;
+        }
+        self.write_poll_inboxes(&w, inboxes)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    pub fn poll_invitations(&self, uid: &str) -> R<Vec<PollInvitation>> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(POLL_INVITATIONS)?;
+        let Some(v) = t.get(uid)? else { return Ok(Vec::new()) };
+        self.unseal_raw(&Self::poll_invitation_aad(uid), v.value()).and_then(|p| dec(&p)).ok_or_else(|| anyhow::anyhow!("Could not read poll invitations"))
+    }
+
+    pub fn save_poll_invitations(&self, uid: &str, list: Vec<PollInvitation>) -> R<()> {
+        let w = self.db.begin_write()?;
+        self.write_poll_inboxes(&w, &[(uid.to_string(), list)])?;
+        w.commit()?;
+        Ok(())
+    }
+
+    fn write_poll_inboxes(&self, w: &redb::WriteTransaction, inboxes: &[(String, Vec<PollInvitation>)]) -> R<()> {
+        let mut t = w.open_table(POLL_INVITATIONS)?;
+        for (uid, list) in inboxes {
+            if list.is_empty() {
+                t.remove(uid.as_str())?;
+            } else {
+                t.insert(uid.as_str(), self.seal_raw(&Self::poll_invitation_aad(uid), &enc(list)).as_slice())?;
+            }
+        }
         Ok(())
     }
 
@@ -1338,8 +1475,9 @@ impl Store {
         Ok(t.get(id)?.and_then(|v| self.unseal_raw(&Self::image_aad(b"meta", id), v.value())).and_then(|p| dec(&p)))
     }
 
-    /// Commit the encrypted attachment, quota and any offline delivery together.
-    pub fn put_clip(&self, id: u64, meta: &ImageMeta, data: &[u8], offline: Option<(&str, &OfflineMessage)>) -> R<()> {
+    /// Commit the encrypted attachment, quota and any offline delivery together. The inner
+    /// error tells the sender that there is no room for it.
+    pub fn put_clip(&self, id: u64, meta: &ImageMeta, data: &[u8], offline: Option<(&str, &OfflineMessage)>) -> R<Result<(), &'static str>> {
         let queue = if let Some((uid, msg)) = offline {
             let next = self.next_id("next_offline")?;
             Some((uid, next, self.seal_raw(&Self::offline_aad(uid, next), &enc(msg))))
@@ -1351,19 +1489,34 @@ impl Store {
         let w = self.db.begin_write()?;
         {
             let mut totals = w.open_table(META)?;
+            let mut clips = w.open_table(CLIPS)?;
+            let mut metas = w.open_table(IMAGE_META)?;
             let charged = (sealed.len() as u64).max(65536);
             let used = totals.get("video_bytes")?.and_then(|v| dec::<u64>(v.value())).unwrap_or(0);
-            anyhow::ensure!(used.saturating_add(charged) <= 1024 * 1024 * 1024, "Server video message storage is full");
+            if used.saturating_add(charged) > CLIP_ROOM {
+                return Ok(Err("The server's storage for video messages and waiting pictures is full. Please try again later."));
+            }
+            let mut mine = charged;
+            for row in clips.iter()? {
+                let (k, v) = row?;
+                let m = metas.get(k.value())?.and_then(|m| self.unseal_raw(&Self::image_aad(b"meta", k.value()), m.value())).and_then(|p| dec::<ImageMeta>(&p));
+                if m.is_some_and(|m| m.uids.first() == meta.uids.first()) {
+                    mine = mine.saturating_add(v.value().1);
+                }
+            }
+            if mine > CLIP_ROOM_EACH {
+                return Ok(Err("Your share of the server's storage for video messages and waiting pictures is full. Please try again later."));
+            }
             totals.insert("video_bytes", enc(&(used + charged)).as_slice())?;
-            w.open_table(CLIPS)?.insert(id, (meta.ts, charged))?;
-            w.open_table(IMAGE_META)?.insert(id, info.as_slice())?;
+            clips.insert(id, (meta.ts, charged))?;
+            metas.insert(id, info.as_slice())?;
             w.open_table(IMAGE_DATA)?.insert(id, sealed.as_slice())?;
             if let Some((uid, n, blob)) = queue {
                 w.open_table(OFFLINE)?.insert((uid, n), blob.as_slice())?;
             }
         }
         w.commit()?;
-        Ok(())
+        Ok(Ok(()))
     }
 
     pub fn expire_clips(&self, cutoff: u64) -> R<()> {
@@ -1375,6 +1528,45 @@ impl Store {
         self.remove_attachments(&ids)
     }
 
+    /// Pictures that waited for `uid` and just reached them stay like any other private
+    /// picture: they no longer expire with, or count towards, what is still waiting.
+    /// `notes` are the messages they were given.
+    pub fn keep_delivered_pictures(&self, uid: &str, notes: &[OfflineMessage]) -> R<()> {
+        let mut ids = Vec::new();
+        for n in notes {
+            let Some(r) = ImageRef::parse(&n.text) else { continue };
+            // A typed text can name any id: only a picture really sent with this message.
+            let sent = |m: ImageMeta| m.ch.is_none() && m.ts == n.ts && m.name != CLIP_NAME && m.uids == [n.from_uid.as_str(), uid];
+            if self.image_meta(r.id)?.is_some_and(sent) {
+                ids.push(r.id);
+            }
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let w = self.db.begin_write()?;
+        Self::uncharge(&w, &ids)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Takes attachments off the books of what may wait or expires (they may be gone).
+    fn uncharge(w: &redb::WriteTransaction, ids: &[u64]) -> R<()> {
+        let mut clips = w.open_table(CLIPS)?;
+        let mut freed = 0;
+        for &id in ids {
+            if let Some(v) = clips.remove(id)? {
+                freed += v.value().1;
+            }
+        }
+        if freed > 0 {
+            let mut t = w.open_table(META)?;
+            let used = t.get("video_bytes")?.and_then(|v| dec::<u64>(v.value())).unwrap_or(0);
+            t.insert("video_bytes", enc(&used.saturating_sub(freed)).as_slice())?;
+        }
+        Ok(())
+    }
+
     fn remove_attachments(&self, ids: &[u64]) -> R<()> {
         if ids.is_empty() {
             return Ok(());
@@ -1383,21 +1575,12 @@ impl Store {
         {
             let mut m = w.open_table(IMAGE_META)?;
             let mut d = w.open_table(IMAGE_DATA)?;
-            let mut clips = w.open_table(CLIPS)?;
-            let mut freed = 0;
             for &id in ids {
                 m.remove(id)?;
                 d.remove(id)?;
-                if let Some(v) = clips.remove(id)? {
-                    freed += v.value().1;
-                }
-            }
-            if freed > 0 {
-                let mut t = w.open_table(META)?;
-                let used = t.get("video_bytes")?.and_then(|v| dec::<u64>(v.value())).unwrap_or(0);
-                t.insert("video_bytes", enc(&used.saturating_sub(freed)).as_slice())?;
             }
         }
+        Self::uncharge(&w, ids)?;
         w.commit()?;
         Ok(())
     }
@@ -1457,7 +1640,7 @@ impl Store {
     }
 
     pub fn append_chat(&self, ch: ChannelId, m: &StoredMessage) -> R<MessageId> {
-        let id = self.next_id("next_message")?;
+        let id = self.new_message_id()?;
         let blob = self.seal(ch, id, m);
         let w = self.db.begin_write()?;
         w.open_table(CHAT)?.insert((ch, id), blob.as_slice())?;
@@ -1568,6 +1751,7 @@ impl Store {
             for k in &keys {
                 e.remove(*k)?;
             }
+            w.open_table(POLLS)?.retain_in((ch, 0)..=(ch, u64::MAX), |_, _| false)?;
             keys.len()
         };
         w.commit()?;
@@ -1598,6 +1782,7 @@ impl Store {
         let w = self.db.begin_write()?;
         w.open_table(CHAT)?.remove((ch, id))?;
         w.open_table(EDITS)?.remove((ch, id))?;
+        w.open_table(POLLS)?.remove((ch, id))?;
         w.commit()?;
         Ok(())
     }
@@ -1626,9 +1811,11 @@ impl Store {
         {
             let mut t = w.open_table(CHAT)?;
             let mut e = w.open_table(EDITS)?;
+            let mut p = w.open_table(POLLS)?;
             for k in &doomed {
                 t.remove(*k)?;
                 e.remove(*k)?;
+                p.remove(*k)?;
             }
         }
         w.commit()?;
@@ -1665,5 +1852,155 @@ mod tests {
         assert!(a.legacy_email.is_none() && !a.must_change);
         let new = AccountRec { must_change: true, ..a };
         assert!(dec::<AccountRec>(&enc(&new)).unwrap().must_change);
+    }
+
+    fn with_store(test: impl FnOnce(&Path)) {
+        let dir = std::env::temp_dir().join(format!("voxa-store-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        test(&dir.join("test.redb"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn upgrading_gives_polls_to_members_and_channel_admins_but_not_guests() {
+        with_store(|path| {
+            let group = |id, kind, perms| GroupInfo { id, kind, name: id.to_string(), perms, talk_power: 0, join_power: 0, sort: 0, builtin: id < 10, show_name: false };
+            let polls = perm::POLL_VOTE | perm::POLL_CREATE;
+            {
+                let s = Store::open(path, &[1; 32]).unwrap();
+                s.save_settings(&StoredSettings {
+                    name: "s".into(),
+                    welcome_message: String::new(),
+                    host_message: String::new(),
+                    max_clients: 10,
+                    password_hash: None,
+                    default_server_group: 2,
+                    default_channel_group: 6,
+                    channel_admin_group: 4,
+                    chat_retention_days: 0,
+                    created: 0,
+                })
+                .unwrap();
+                for g in [
+                    group(1, GroupKind::Server, (1 << 44) - 1),
+                    group(2, GroupKind::Server, perm::CALENDAR_VIEW | perm::CALENDAR_RSVP),
+                    group(3, GroupKind::Server, perm::CALENDAR_VIEW),
+                    group(4, GroupKind::Channel, perm::CHAT_PIN),
+                    group(5, GroupKind::Channel, perm::CHAT_DELETE),
+                    group(20, GroupKind::Server, perm::CALENDAR_RSVP),
+                ] {
+                    s.save_group(&g).unwrap();
+                }
+                let w = s.db.begin_write().unwrap();
+                w.open_table(META).unwrap().insert("schema", 7u64.to_le_bytes().as_slice()).unwrap();
+                w.commit().unwrap();
+            }
+            let s = Store::open(path, &[1; 32]).unwrap();
+            let groups = s.load_groups().unwrap();
+            let given: Vec<GroupId> = groups.iter().filter(|g| g.perms & polls == polls).map(|g| g.id).collect();
+            assert_eq!(given, [1, 2, 4, 20]);
+            assert_eq!(groups[0].perms, perm::ALL);
+            // An administrator who takes it away again keeps it that way.
+            s.save_group(&group(2, GroupKind::Server, perm::CALENDAR_RSVP)).unwrap();
+            drop(s);
+            let s = Store::open(path, &[1; 32]).unwrap();
+            assert!(s.load_groups().unwrap().iter().any(|g| g.id == 2 && g.perms & polls == 0));
+        });
+    }
+
+    #[test]
+    fn polls_go_with_their_message_and_never_come_back() {
+        with_store(|path| {
+            let s = Store::open(path, &[1; 32]).unwrap();
+            let poll = PollRec {
+                question: "Where?".into(),
+                options: vec!["Here".into(), "There".into()],
+                multiple: false,
+                anonymous: false,
+                created_uid: "a".into(),
+                created_by: "A".into(),
+                created: 1,
+                ends: None,
+                closed: false,
+                votes: Vec::new(),
+            };
+            let start = |ch, ts| {
+                let id = s.new_message_id().unwrap();
+                let m = StoredMessage { from_uid: "a".into(), from_name: "A".into(), ts, text: "Where?".into() };
+                s.save_poll(ch, id, &poll, Some(&m), &[]).unwrap();
+                assert!(s.poll(ch, id).unwrap().is_some() && s.get_chat(ch, id).unwrap().is_some());
+                id
+            };
+            let gone = |ch, id| {
+                assert!(s.poll(ch, id).unwrap().is_none());
+                // A vote that was already on its way.
+                assert!(s.save_poll(ch, id, &poll, None, &[]).is_err());
+                assert!(s.poll(ch, id).unwrap().is_none());
+            };
+            let (old, new) = (start(1, 10), start(1, 100));
+            let elsewhere = start(2, 10);
+            s.purge_chat_before(50).unwrap();
+            gone(1, old);
+            gone(2, elsewhere);
+            assert!(s.poll(1, new).unwrap().is_some());
+            // The same number in another channel is another message.
+            assert!(s.poll(2, new).unwrap().is_none());
+            s.delete_chat(1, new).unwrap();
+            gone(1, new);
+            let (a, b, c) = (start(1, 1), start(1, 1), start(2, 1));
+            s.clear_chat(1).unwrap();
+            gone(1, a);
+            gone(1, b);
+            assert!(s.poll(2, c).unwrap().is_some());
+            s.delete_channel(2).unwrap();
+            gone(2, c);
+        });
+    }
+
+    #[test]
+    fn nobody_uses_up_the_room_for_what_waits() {
+        with_store(|path| {
+            let s = Store::open(path, &[1; 32]).unwrap();
+            let left = |id, from: &str| {
+                let meta = ImageMeta { ch: None, msg: 0, uids: vec![from.into(), "b".into()], ts: 10, name: "cat.gif".into() };
+                s.put_clip(id, &meta, b"gif", None).unwrap()
+            };
+            let resize = |id, bytes| {
+                let w = s.db.begin_write().unwrap();
+                w.open_table(CLIPS).unwrap().insert(id, (10, bytes)).unwrap();
+                w.commit().unwrap();
+            };
+            left(1, "a").unwrap();
+            resize(1, CLIP_ROOM_EACH - 65536);
+            left(2, "a").unwrap();
+            assert!(left(3, "a").is_err());
+            assert!(s.image_meta(3).unwrap().is_none());
+            left(4, "c").unwrap();
+            s.expire_clips(11).unwrap();
+            left(5, "a").unwrap();
+        });
+    }
+
+    #[test]
+    fn one_unreadable_inbox_does_not_stop_the_clean_up() {
+        with_store(|path| {
+            let s = Store::open(path, &[1; 32]).unwrap();
+            let event = |sent_at| EventInvitation { channel: 1, id: sent_at, from_uid: "a".into(), from_name: "A".into(), sent_at };
+            let poll = |sent_at| PollInvitation { channel: 1, id: sent_at, from_uid: "a".into(), from_name: "A".into(), sent_at };
+            s.save_calendar_changes(None, None, &[("b".into(), vec![event(10), event(90)]), ("c".into(), vec![event(10)])]).unwrap();
+            for (uid, list) in [("b", vec![poll(10), poll(90)]), ("c", vec![poll(10)])] {
+                s.save_poll_invitations(uid, list).unwrap();
+            }
+            let w = s.db.begin_write().unwrap();
+            w.open_table(INVITATIONS).unwrap().insert("aa", b"garbage".as_slice()).unwrap();
+            w.open_table(POLL_INVITATIONS).unwrap().insert("aa", b"garbage".as_slice()).unwrap();
+            w.commit().unwrap();
+            assert!(s.invitations("aa").is_err() && s.poll_invitations("aa").is_err());
+            s.purge_invitations_before(50).unwrap();
+            assert!(s.invitations("aa").unwrap().is_empty() && s.poll_invitations("aa").unwrap().is_empty());
+            assert_eq!(s.invitations("b").unwrap(), [event(90)]);
+            assert_eq!(s.poll_invitations("b").unwrap(), [poll(90)]);
+            assert!(s.invitations("c").unwrap().is_empty() && s.poll_invitations("c").unwrap().is_empty());
+        });
     }
 }

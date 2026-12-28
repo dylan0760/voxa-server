@@ -239,6 +239,21 @@ pub enum C2S {
     InviteToEvent { channel: ChannelId, id: EventId, invitees: Vec<String> },
     /// Only the receiving identity can clear its own invitation.
     DismissEventInvite { channel: ChannelId, id: EventId },
+    // Server 1.33+: append only.
+    /// Starts a poll in the channel you are in ("Create polls") and invites people to it.
+    CreatePoll { channel: ChannelId, poll: PollDraft, invitees: Vec<String> },
+    /// Your whole vote: positions in the poll's options. Empty takes it back.
+    VotePoll { channel: ChannelId, id: MessageId, options: Vec<u8> },
+    /// Ends the voting (whoever started the poll, or "Delete anyone's chat messages").
+    ClosePoll { channel: ChannelId, id: MessageId },
+    /// Invites more people to a poll you started.
+    InviteToPoll { channel: ChannelId, id: MessageId, invitees: Vec<String> },
+    /// Only the receiving identity can clear its own invitation.
+    DismissPollInvite { channel: ChannelId, id: MessageId },
+    /// Who voted for what (answered with `PollVoters`; refused for anonymous polls).
+    GetPollVoters { channel: ChannelId, id: MessageId },
+    /// `SendGif` to one person, who may be offline: it then waits with their messages.
+    SendGifTo { uid: String, id: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -421,6 +436,8 @@ pub enum S2C {
         peer: ClientId,
         stream: u32,
     },
+    /// What was just left for someone who is (or looks) offline, for your side of the
+    /// conversation: a video message, and since Voxa 1.43 also a picture or GIF.
     OfflineVideoSent {
         uid: String,
         text: String,
@@ -431,8 +448,16 @@ pub enum S2C {
     SignInRequired { uid: String, server: String },
     /// Current invitations for this recipient, filtered like the calendars.
     EventInvitations(Vec<EventInvitation>),
-    /// Aggregate feedback; never reveal which invitees are currently connected.
+    /// Aggregate feedback; never reveal which invitees are currently connected. The same
+    /// for invitations to polls (Voxa 1.43+).
     EventInvitesSent { sent: u32, skipped: u32 },
+    // Voxa 1.43+
+    /// Polls, new or changed. Those of a message come right before that message, and
+    /// those of `History`, `Pins` and `PollInvitations` right before them.
+    Polls(Vec<PollInfo>),
+    /// The poll invitations you can use at the moment.
+    PollInvitations(Vec<PollInvitation>),
+    PollVoters { channel: ChannelId, id: MessageId, voters: Vec<PollVoter> },
 }
 
 /// Messages on the secondary "bulk" connection used for screen sharing and file
@@ -478,6 +503,8 @@ pub enum BulkC2S {
     AddServerGifTagged { id: u32, category: String, name: String, tags: Vec<String>, data: Vec<u8> },
     DirectFrame { to: ClientId, stream: u32, jpeg: Vec<u8> },
     VideoMessage { id: u32, uid: String, data: Vec<u8> },
+    /// `ChatImage` to one person, who may be offline (servers 1.33.0+).
+    ChatImageTo { id: u32, uid: String, name: String, width: u32, height: u32, data: Vec<u8> },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

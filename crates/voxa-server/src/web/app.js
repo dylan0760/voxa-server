@@ -287,6 +287,7 @@
     FILE_DOWNLOAD: 25, FILE_DELETE: 26, SCREEN_SHARE: 27, CHANNEL_COMMANDER: 28, CHAT_HISTORY: 29,
     CLIENT_DESCRIPTION_EDIT: 30, IGNORE_SERVER_MAXCLIENTS: 31, CHANNEL_JOIN: 32, CHANNEL_JOIN_IGNORE_POWER: 33,
     CHAT_CLEAR: 34, CHAT_PIN: 35, CHAT_EDIT_OWN: 36, SERVER_EVENTS: 37, CALENDAR_VIEW: 38, CALENDAR_RSVP: 39, CALENDAR_EVENTS: 40, CALENDAR_MANAGE: 41, CHANNEL_VIEW: 42, GIF_MANAGE: 43,
+    POLL_VOTE: 44, POLL_CREATE: 45,
   };
   const PERM_NAMES = [
     [P.SERVER_EDIT, T('Edit virtual server settings')], [P.CHANNEL_CREATE_PERMANENT, T('Create permanent channels')],
@@ -297,7 +298,7 @@
     [P.CLIENT_KICK_SERVER, T('Kick clients from server')], [P.CLIENT_BAN, T('Ban clients')], [P.BAN_LIST, T('View and edit ban list')],
     [P.CLIENT_POKE, T('Poke clients')], [P.PRIVATE_MESSAGE, T('Send private messages')], [P.SERVER_EVENTS, T('See server events (the Server tab)')], [P.CALENDAR_VIEW, T('See the channel calendar')], [P.CALENDAR_RSVP, T('Answer calendar invitations')], [P.CALENDAR_EVENTS, T('Create and edit calendar events')], [P.CALENDAR_MANAGE, T('Create, rename and delete calendars')], [P.SERVER_CHAT, T('Send server chat messages (no longer used)')],
     [P.CHANNEL_CHAT, T('Send channel chat messages')], [P.CHAT_HISTORY, T('Read chat history')], [P.CHAT_DELETE, "Delete anyone's chat messages (incl. history)"],
-    [P.CHAT_CLEAR, T('Clear entire chat history')], [P.CHAT_PIN, T('Pin messages')], [P.CHAT_EDIT_OWN, T('Edit own chat messages')], [P.GROUP_MANAGE, T('Create, edit and delete groups')],
+    [P.CHAT_CLEAR, T('Clear entire chat history')], [P.CHAT_PIN, T('Pin messages')], [P.CHAT_EDIT_OWN, T('Edit own chat messages')], [P.POLL_VOTE, T('Vote in polls')], [P.POLL_CREATE, T('Create polls')], [P.GROUP_MANAGE, T('Create, edit and delete groups')],
     [P.GROUP_ASSIGN_SERVER, T('Assign server groups')], [P.GROUP_ASSIGN_CHANNEL, T('Assign channel groups')], [P.TALK_POWER_GRANT, T('Grant / revoke talk power')],
     [P.PRIVILEGE_KEY_CREATE, T('Create privilege keys')], [P.FILE_BROWSE, T('Browse channel files')], [P.FILE_UPLOAD, T('Upload files')],
     [P.FILE_DOWNLOAD, T('Download files')], [P.FILE_DELETE, T('Delete files')], [P.SCREEN_SHARE, T('Share screen / applications')],
@@ -353,7 +354,7 @@
     me: 0, uid: '', server: null, channels: new Map(), clients: new Map(), groups: new Map(), extra: 0,
     logs: new Map(), tab: 'channel', dms: [], selected: { kind: 'server' }, right: 'info', showRight: true,
     people: [], peopleAsked: 0, collapsed: new Set(), pins: null, showPins: false, wait: {}, dragging: false,
-    connected: false, msgDirty: true, presences: new Map(),
+    connected: false, msgDirty: true, presences: new Map(), polls: new Map(), ticked: new Map(),
   };
   let es = null;
   S.blocks = new Set();
@@ -791,6 +792,7 @@
         S.groups = new Map(v.groups.map((g) => [g.id, g]));
         S.logs = new Map();
         S.presences = new Map();
+        S.polls.clear(); S.ticked.clear();
         S.editing = null;
         S.account = null; S.accountPolicy = null; S.hidden = new Map(); S.accountPrompted = false;
         avatars.clear();
@@ -867,6 +869,9 @@
           const was = c.channel;
           c.channel = v.channel;
           if (v.id === S.me) {
+            // What happens there while I am elsewhere is not sent to me: load it again then.
+            S.logs.delete('ch:' + was);
+            forgetPolls((p) => p.channel !== v.channel);
             S.msgDirty = true;
             if (S.tab === 'channel') activateTab('channel');
             if (v.by) toast('You were moved by ' + v.by);
@@ -914,6 +919,7 @@
         if (!key) break;
         const l = log(key);
         l.lines = l.lines.filter((x) => !(x.msg && x.msg.id === v.id));
+        forgetPolls((p) => p.id === v.id && p.channel === v.target.Channel);
         if (key === tabKey()) S.msgDirty = true;
         if (S.pins) S.pins = S.pins.filter((p) => p.message.id !== v.id);
         break;
@@ -922,6 +928,7 @@
         const key = keyOf(v.target);
         if (!key) break;
         log(key).lines = [];
+        forgetPolls((p) => p.channel === v.target.Channel);
         pushEvent(key, T('The chat history was cleared by ') + v.by, 'warn');
         S.msgDirty = true;
         break;
@@ -982,6 +989,7 @@
         if (fresh.length) toast(`${T('Event invitations')} (${v.length}) · ${T('Open in Voxa')}`);
         break;
       }
+      case 'Polls': updatePolls(v); break;
       case 'AccountPolicy':
         S.accountPolicy = v;
         break;
@@ -1379,7 +1387,7 @@
     if (!S.pins.length) { put(R.pins, el('span', { class: 'dim' }, T('📌 No pinned messages in this chat.'))); return; }
     put(R.pins, ...S.pins.map((p) => el('div', { class: 'pin' },
       el('span', null, '📌'),
-      el('div', { style: 'flex:1;min-width:0' }, el('div', null, el('span', { class: 'strong' }, p.message.from_name), el('span', { class: 'dim small' }, '  ' + fmtDate(p.message.ts) + ' · pinned by ' + p.pinned_by)), el('div', { class: 'desc' }, messageText(p.message.text))),
+      el('div', { style: 'flex:1;min-width:0' }, el('div', null, el('span', { class: 'strong' }, p.message.from_name), el('span', { class: 'dim small' }, '  ' + fmtDate(p.message.ts) + ' · pinned by ' + p.pinned_by)), pollCard(pollOf(p.message, tabTarget())) || el('div', { class: 'desc' }, messageText(p.message.text))),
       can(P.CHAT_PIN) ? el('button', { class: 'btn small', onclick: () => send({ PinMessage: { target: tabTarget(), id: p.message.id, pin: false } }) }, T('Unpin')) : null)));
   }
 
@@ -1458,7 +1466,8 @@
       const cont = prev && prev.from_uid === m.from_uid && m.ts - prev.ts < 300;
       const mine = m.from_uid === S.uid;
       const canDel = isDm || mine || can(P.CHAT_DELETE);
-      const canEdit = !isDm && mine && m.id && !IMAGE_RE.test(m.text) && can(P.CHAT_EDIT_OWN);
+      const poll = pollOf(m, target);
+      const canEdit = !isDm && !poll && mine && m.id && !IMAGE_RE.test(m.text) && can(P.CHAT_EDIT_OWN);
       const editing = S.editing && S.editing.key === key && S.editing.id === m.id;
       const actions = el('div', { class: 'actions' },
         canEdit && !editing ? el('button', { class: 'icon-btn', title: T('Edit message'), onclick: () => startEdit(key, m) }, '✏️') : null,
@@ -1470,7 +1479,7 @@
         el('div', { class: 'body' },
           cont ? null : el('div', { class: 'head' }, el('span', { class: 'from' }, m.from_name), el('span', { class: 'time' }, fmtTime(m.ts))),
           editing ? [S.editing.box, el('div', { class: 'edit-hint' }, T('Enter to save · Esc to cancel · Shift+Enter for a new line'))]
-            : el('div', { class: 'text', title: fmtDate(m.ts) }, messageText(m.text), m.edited ? el('span', { class: 'edited', title: T('Edited ') + fmtDate(m.edited) }, '(edited)') : null)),
+            : pollCard(poll) || el('div', { class: 'text', title: fmtDate(m.ts) }, messageText(m.text), m.edited ? el('span', { class: 'edited', title: T('Edited ') + fmtDate(m.edited) }, '(edited)') : null)),
         actions));
       prev = m;
     }
@@ -1479,6 +1488,98 @@
     if (editFocused) S.editing.box.focus();
     if (atBottom || box.dataset.key !== key) box.scrollTop = box.scrollHeight;
     box.dataset.key = key;
+  }
+
+  // ---------------------------------------------------------------- polls
+  // Servers 1.33.0+: a poll belongs to the channel chat message with the same id. The page
+  // shows polls and votes in them; starting one and inviting people is done in the app.
+  const pollKey = (channel, id) => channel + ':' + id;
+  const pollOf = (m, target) => (target && target.Channel !== undefined ? S.polls.get(pollKey(target.Channel, m.id)) : undefined);
+  const pollOpen = (p) => !p.closed && (p.ends == null || p.ends > now());
+  const fill = (text, v) => T(text).replace('{}', () => v);
+  function timeLeft(secs) {
+    const m = Math.max(1, Math.ceil(secs / 60));
+    return m < 60 ? m + 'm' : fmtDuration(m * 60);
+  }
+  function forgetPolls(gone) {
+    for (const [key, p] of S.polls) if (gone(p)) { S.polls.delete(key); S.ticked.delete(key); }
+  }
+  function updatePolls(list) {
+    for (const p of list) {
+      const key = pollKey(p.channel, p.id), old = S.polls.get(key);
+      // Ticks that were not sent stay while others vote, until my own vote changes.
+      if (old && String(old.mine) !== String(p.mine)) S.ticked.delete(key);
+      S.polls.set(key, p);
+      if (!redrawPoll(key)) S.msgDirty = true;
+    }
+  }
+  /// Draws a poll again where it is on screen, leaving the rest of the chat alone.
+  function redrawPoll(key) {
+    const shown = document.querySelectorAll(`[data-poll="${key}"]`);
+    for (const card of shown) {
+      const focused = [...card.querySelectorAll('button')].indexOf(document.activeElement);
+      const fresh = pollCard(S.polls.get(key));
+      card.replaceWith(fresh);
+      if (focused >= 0) fresh.querySelectorAll('button')[focused]?.focus();
+    }
+    return shown.length > 0;
+  }
+  // The time left, and the end of the voting, without anything else happening.
+  setInterval(() => {
+    for (const [key, p] of S.polls) if (p.ends != null && !p.closed && p.ends > now() - 60) redrawPoll(key);
+  }, 30000);
+
+  function pollCard(p) {
+    if (!p) return null;
+    const key = pollKey(p.channel, p.id), at = { channel: p.channel, id: p.id };
+    const open = pollOpen(p), vote = open && can(P.POLL_VOTE);
+    const choice = (vote && S.ticked.get(key)) || p.mine;
+    const cast = (options) => send({ VotePoll: { ...at, options } });
+    const best = open ? 0 : Math.max(...p.options.map((o) => o[1]));
+    const answers = p.options.map(([text, votes], i) => {
+      const on = choice.includes(i);
+      const share = p.voters ? Math.min(100, Math.round(votes * 100 / p.voters)) : 0;
+      return el('button', {
+        type: 'button', class: 'answer' + (on ? ' on' : '') + (best && votes === best ? ' best' : ''), disabled: !vote,
+        role: p.multiple ? 'checkbox' : 'radio', 'aria-checked': String(on),
+        onclick: () => {
+          if (p.multiple) {
+            S.ticked.set(key, on ? choice.filter((o) => o !== i) : [...choice, i].sort((a, b) => a - b));
+            redrawPoll(key);
+          } else if (!on) cast([i]);
+        },
+      }, el('span', { class: 'share', style: `width:${share}%` }), vote || on ? el('span', { class: 'mark' }, on ? '✔' : '') : null,
+        el('span', { class: 'what' }, text), el('span', { class: 'count' }, votes + ' · ' + share + '%'));
+    });
+    const voters = fill('Voters: {}', p.voters);
+    const state = !open ? T('Final results') + ' · ' + voters : p.ends != null ? voters + ' · ' + fill('ends in {}', timeLeft(p.ends - now())) : voters;
+    const note = (text, title) => el('div', { class: 'dim small', title }, text);
+    return el('div', { class: 'poll', 'data-poll': key },
+      p.anonymous ? note(T('📊 Poll · anonymous'), T('Anonymous: nobody can see who voted for what')) : note(T('📊 Poll · votes are public'), T('Everyone who can see this poll can see who voted for what')),
+      el('div', { class: 'question' }, p.question),
+      vote ? note(T(p.multiple ? 'Choose one or more answers' : 'Choose one answer')) : null,
+      el('div', { class: 'answers' + (p.multiple ? ' multiple' : ''), role: p.multiple ? 'group' : 'radiogroup', 'aria-label': p.question }, answers),
+      note(state),
+      open && !vote ? note(T('You can see this poll, but not vote in it.')) : null,
+      el('div', { class: 'btns' },
+        vote && p.multiple ? el('button', { class: 'btn small primary', disabled: !choice.length || String(choice) === String(p.mine), onclick: () => cast(choice) }, T('Vote')) : null,
+        vote && p.mine.length ? el('button', { class: 'btn small', onclick: () => { S.ticked.delete(key); cast([]); } }, T('Remove my vote')) : null,
+        !p.anonymous && p.voters ? el('button', { class: 'btn small', onclick: () => {
+          S.wait.PollVoters = (v) => { delete S.wait.PollVoters; votersDialog(v); };
+          send({ GetPollVoters: at });
+        } }, T('👥 Who voted')) : null,
+        open && (p.created_uid === S.uid || can(P.CHAT_DELETE)) ? el('button', { class: 'btn small', onclick: () => {
+          confirmDialog(T('End poll'), T('End this poll? Nobody can vote in it afterwards.'), T('End poll'), true).then((ok) => ok && send({ ClosePoll: at }));
+        } }, '⏹ ' + T('End poll')) : null));
+  }
+  function votersDialog({ channel, id, voters }) {
+    const p = S.polls.get(pollKey(channel, id));
+    if (!p) return;
+    voters.sort((a, b) => a.name.localeCompare(b.name));
+    dialog(T('👥 Who voted'), el('div', null, el('div', { class: 'strong' }, p.question), p.options.map(([text], i) => {
+      const chose = voters.filter((v) => v.options.includes(i));
+      return [el('div', { class: 'voted' }, chose.length + ' · ' + text), chose.map((v) => el('div', { class: 'voter' }, avatar(v.name, v.uid, 20), v.name))];
+    })), [{ label: T('Close') }]);
   }
 
   /// Edits one of your own messages in place (servers 1.15.0+).

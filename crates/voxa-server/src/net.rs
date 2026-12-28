@@ -176,7 +176,7 @@ async fn control(
             r = timeout(Duration::from_secs(45), reader.recv::<C2S>()) => match r.inspect(|m| if m.is_ok() { TRAFFIC.received(Cat::Chat, reader.last_size) }) {
                 Ok(Ok(C2S::Disconnect(msg))) => break LeaveReason::Disconnected(state_trunc(&msg)),
                 // GIF searches and sends wait on the GIF service: in their own task (1.27.0+).
-                Ok(Ok(msg @ (C2S::SearchGifs { .. } | C2S::SendGif { .. } | C2S::ServerGifs { .. } | C2S::RemoveServerGif(_)))) => {
+                Ok(Ok(msg @ (C2S::SearchGifs { .. } | C2S::SendGif { .. } | C2S::SendGifTo { .. } | C2S::ServerGifs { .. } | C2S::RemoveServerGif(_)))) => {
                     bad = 0;
                     let (srv,lease)=(server.clone(),close.clone());
                     tokio::spawn(async move { let _lease=lease; srv.gif_message(id,msg).await; });
@@ -468,16 +468,23 @@ async fn bulk(
                     h.abort();
                 }
             }
-            BulkC2S::ChatImage { id: tid, target, name, width, height, data } => {
+            m @ (BulkC2S::ChatImage { id: tid, .. } | BulkC2S::ChatImageTo { id: tid, .. }) => {
                 let job_lease = lease.clone();
                 // Waiting for a slot here also stops reading more data from this client.
                 let Ok(slot) = image_jobs.clone().acquire_owned().await else { break };
                 let (srv, tx) = (server.clone(), btx.clone());
                 tokio::spawn(async move {
                     let _slot = slot;
-                    let r = tokio::task::spawn_blocking(move || {let _lease=job_lease;srv.post_image(id, target, &name, width, height, data)})
-                        .await
-                        .unwrap_or_else(|e| Err(e.to_string()));
+                    let r = tokio::task::spawn_blocking(move || {
+                        let _lease = job_lease;
+                        match m {
+                            BulkC2S::ChatImage { target, name, width, height, data, .. } => srv.post_image(id, target, &name, width, height, data),
+                            BulkC2S::ChatImageTo { uid, name, width, height, data, .. } => srv.post_image_to(id, &uid, &name, width, height, &data),
+                            _ => unreachable!(),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
                     let _ = tx
                         .send(match r {
                             Ok(()) => BulkS2C::ChatImageSent { id: tid },

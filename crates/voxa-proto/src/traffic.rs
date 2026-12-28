@@ -108,6 +108,7 @@ pub fn bulk_c2s(m: &BulkC2S) -> Cat {
         | BulkC2S::Download { .. }
         | BulkC2S::Cancel { .. }
         | BulkC2S::ChatImage { .. }
+        | BulkC2S::ChatImageTo { .. }
         | BulkC2S::GetImage(_)
         | BulkC2S::GifPreview(_)
         | BulkC2S::AddServerGif { .. }
